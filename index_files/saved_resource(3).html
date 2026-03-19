@@ -1,0 +1,2391 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="th"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🎬 Thesis Hub — All-in-One</title>
+<!-- fonts loaded locally -->
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#F4F3EF;--sf:#FFF;--bd:#E5E0D6;--bd2:#CECABF;
+  --tx:#18150E;--tx2:#5C5647;--tx3:#9E9485;
+  --acc:#1C3D5A;--accl:#EBF2F9;--accb:#B8D0E8;
+  --gn:#1E5C2A;--gnl:#E8F4EA;--gnb:#A8D4AE;
+  --gold:#8A6412;--goldl:#FBF5E6;--goldb:#E5D08A;
+  --red:#B53020;--redl:#FBF0EE;--redb:#E8BDB6;
+  --purple:#5C2E7A;--purpl:#F2EBF8;
+  --r:10px;
+  --gam:#C05810;--gaml:#FEF3EB;
+  --aom:#1A7048;--aoml:#EAF6F0;
+  --lk:#C2185B;--lkl:#FCE4EC;
+  --gb:#1565C0;--gbl:#E3F2FD;
+  --mii:#1A1A1A;--miil:#F0F0F0;
+}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif;background:var(--bg);color:var(--tx);font-size:14px;line-height:1.6;min-height:100vh}
+button,input,select,textarea{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif}
+button{cursor:pointer;border:none;background:none}
+a{color:inherit;text-decoration:none}
+.mono{font-family:'SF Mono','Courier New',monospace}
+
+/* ── App Shell ── */
+.app{display:flex;height:100vh;overflow:hidden}
+.sb{width:200px;background:var(--sf);border-right:1px solid var(--bd);display:flex;flex-direction:column;overflow-y:auto;flex-shrink:0}
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.topbar{background:var(--sf);border-bottom:1px solid var(--bd);padding:10px 18px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-shrink:0}
+.content{flex:1;overflow-y:auto;padding:18px}
+.panel{display:none}.panel.on{display:block}
+
+/* ── Sidebar ── */
+.sb-logo{padding:14px 14px 8px;border-bottom:1px solid var(--bd)}
+.sb-logo h1{font-size:13px;font-weight:700}
+.sb-logo p{font-size:10px;color:var(--tx3);margin-top:1px}
+.sb-sec{padding:9px 10px 2px;font-size:9px;font-weight:700;letter-spacing:1.2px;color:var(--tx3);text-transform:uppercase}
+.si{display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:13px;color:var(--tx2);cursor:pointer;border-radius:7px;margin:1px 5px;transition:all .12s;position:relative}
+.si:hover{background:var(--bg)}
+.si.on{background:var(--accl);color:var(--acc);font-weight:600}
+.si .ic{font-size:14px;width:18px;text-align:center;flex-shrink:0}
+.sbdg{margin-left:auto;background:var(--red);color:#fff;font-size:9px;font-weight:700;padding:1px 5px;border-radius:8px}
+
+/* ── Topbar ── */
+.tb-title{font-size:14px;font-weight:700}
+.tb-sub{font-size:11px;color:var(--tx3);margin-top:1px}
+.pgw{display:flex;align-items:center;gap:7px}
+.pgb{width:70px;height:4px;background:var(--bd);border-radius:2px;overflow:hidden}
+.pgf{height:100%;background:var(--gn);border-radius:2px;transition:width .4s}
+
+/* ── Cards ── */
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);margin-bottom:12px;overflow:hidden}
+.ch{padding:11px 16px;border-bottom:1px solid var(--bd);display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ch h2{font-size:13px;font-weight:700;display:flex;align-items:center;gap:7px}
+
+/* ── Dashboard cards ── */
+.dcg{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:12px}
+@media(min-width:600px){.dcg{grid-template-columns:repeat(4,1fr)}}
+.dc{border-radius:var(--r);border:1px solid;padding:12px;text-align:center}
+.dn{font-size:20px;font-weight:700;font-family:'SF Mono','Courier New',monospace}
+.dl{font-size:11px;margin-top:3px;font-weight:500}
+.dc.g{background:var(--gnl);border-color:var(--gnb)}.dc.g .dn{color:var(--gn)}
+.dc.r{background:var(--redl);border-color:var(--redb)}.dc.r .dn{color:var(--red)}
+.dc.d{background:var(--goldl);border-color:var(--goldb)}.dc.d .dn{color:var(--gold)}
+.dc.b{background:var(--accl);border-color:var(--accb)}.dc.b .dn{color:var(--acc)}
+
+/* ── Tasks ── */
+.ti{display:flex;align-items:flex-start;gap:8px;padding:8px 14px;border-bottom:1px solid var(--bd);transition:background .1s}
+.ti:last-child{border-bottom:none}
+.ti:hover{background:rgba(0,0,0,0.012)}
+.ti.done{opacity:.45}
+.ck{width:17px;height:17px;min-width:17px;border-radius:4px;border:1.5px solid var(--bd2);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all .15s;font-size:9px;font-weight:900;color:#fff;margin-top:2px;flex-shrink:0}
+.ck:hover{border-color:var(--gn)}
+.ck.on{background:var(--gn);border-color:var(--gn)}
+.ck.od{border-color:var(--red)}
+.tt{font-size:13px;flex:1;line-height:1.5}
+.ti.done .tt{text-decoration:line-through;color:var(--tx3)}
+.tdl{font-size:10px;margin-top:1px;font-family:'SF Mono','Courier New',monospace;color:var(--tx3)}
+.tdl.od{color:var(--red)}.tdl.td{color:var(--acc)}
+.tac{display:flex;gap:2px;opacity:0;flex-shrink:0}
+.ti:hover .tac{opacity:1}
+.ib{padding:2px 6px;border-radius:5px;font-size:11px;color:var(--tx3)}
+.ib:hover{background:var(--bg);color:var(--tx)}
+
+/* ── Tags ── */
+.tg{display:inline-flex;align-items:center;padding:2px 7px;border-radius:20px;font-size:10px;font-weight:700}
+.tg-today{background:var(--acc);color:#fff}
+.tg-od{background:var(--red);color:#fff}
+.tg-done{background:var(--gnl);color:var(--gn);border:1px solid var(--gnb)}
+.tg-dl{background:var(--goldl);color:var(--gold);border:1px solid var(--goldb)}
+.tg-warn{background:var(--redl);color:var(--red);border:1px solid var(--redb)}
+.tg-hol{background:#FEE2E2;color:#991B1B;border:1px solid #FECACA}
+
+/* ── Status pills ── */
+.sp{display:inline-flex;align-items:center;gap:3px;padding:2px 8px;border-radius:20px;font-size:10px;font-weight:700}
+.sp-done{background:#D1FAE5;color:#065F46}
+.sp-wip{background:var(--goldl);color:var(--gold)}
+.sp-todo{background:var(--bg);color:var(--tx3);border:1px solid var(--bd)}
+.sp-contact{background:var(--accl);color:var(--acc)}
+.sp-wait{background:var(--purpl);color:var(--purple)}
+.sp-no{background:var(--redl);color:var(--red)}
+.sp-conf{background:#D1FAE5;color:#065F46}
+.sp-idea{background:var(--purpl);color:var(--purple)}
+
+/* ── Progress ── */
+.pr{margin-bottom:8px}
+.pl{display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px}
+.pb{height:6px;background:var(--bd);border-radius:3px;overflow:hidden}
+.pf{height:100%;border-radius:3px;transition:width .5s}
+
+/* ── Form ── */
+.fg{margin-bottom:12px}
+.fl{font-size:12px;font-weight:600;color:var(--tx2);margin-bottom:4px;display:block}
+.fi{width:100%;padding:8px 12px;border:1.5px solid var(--bd2);border-radius:7px;font-size:13px;color:var(--tx);background:var(--bg);outline:none}
+.fi:focus{border-color:var(--acc)}
+.fita{resize:vertical;min-height:70px}
+.fsel{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%23888' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;padding-right:28px}
+
+/* ── Buttons ── */
+.btn{padding:7px 14px;border-radius:7px;font-size:13px;font-weight:600;cursor:pointer;border:none;transition:all .15s}
+.btn-a{background:var(--acc);color:#fff}.btn-a:hover{background:#152E44}
+.btn-g{background:var(--gn);color:#fff}.btn-g:hover{background:#174820}
+.btn-h{border:1.5px solid var(--bd2);color:var(--tx2);background:transparent}.btn-h:hover{border-color:var(--tx3)}
+.btn-r{background:var(--red);color:#fff}
+.btn-sm{padding:4px 10px;font-size:12px}
+
+/* ── Modal ── */
+.ov{position:fixed;inset:0;background:rgba(0,0,0,0.45);z-index:500;display:flex;align-items:center;justify-content:center;padding:14px}
+.ov.h{display:none}
+.mo{background:var(--sf);border-radius:12px;width:100%;max-width:480px;max-height:92vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,.2)}
+.moh{padding:13px 16px;border-bottom:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;background:var(--sf);z-index:1}
+.moh h3{font-size:14px;font-weight:700}
+.mob{padding:16px}
+.mof{padding:10px 16px;border-top:1px solid var(--bd);display:flex;gap:8px;justify-content:flex-end}
+
+/* ── Calendar ── */
+.cal-hdr{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-bottom:4px}
+.cal-dn{text-align:center;font-size:10px;font-weight:700;color:var(--tx3);padding:4px}
+.cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}
+.cal-cell{background:var(--bg);border:1px solid var(--bd);border-radius:5px;padding:4px;min-height:64px;cursor:pointer;transition:border-color .1s;font-size:9px;overflow:hidden}
+.cal-cell:hover{border-color:var(--acc)}
+.cal-cell.ctoday{border-color:var(--acc)!important;background:var(--accl)}
+.cal-cell.chas{border-color:var(--gn)}
+.cal-cell.cod{border-color:var(--red)}
+.cal-cell.chol{background:#FEF2F2;border-color:#FECACA}
+.cal-cell.cpast{opacity:.5}
+.cal-cell.cempty{background:transparent;border-color:transparent;cursor:default}
+.cal-num{font-weight:700;font-size:12px;margin-bottom:3px;display:flex;align-items:center;gap:2px}
+.cal-cell.ctoday .cal-num{color:var(--acc)}
+.cal-cell.chol .cal-num{color:#991B1B}
+.cal-ev{font-size:9px;padding:1px 4px;border-radius:3px;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.6;font-weight:500}
+.cal-nav{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.cal-nav button{padding:4px 10px;border-radius:6px;border:1px solid var(--bd2);background:var(--sf);font-size:12px;cursor:pointer}
+.cal-nav button:hover{background:var(--bg)}
+
+/* ── Crew ── */
+.crew-card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);overflow:hidden}
+.crew-top{padding:12px 14px;display:flex;gap:10px;align-items:flex-start}
+.crew-av{width:38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:700;color:#fff;flex-shrink:0}
+.crew-links{padding:7px 14px;border-top:1px solid var(--bd);display:flex;gap:5px;flex-wrap:wrap}
+.cl{font-size:11px;font-weight:600;padding:3px 9px;border-radius:6px;text-decoration:none}
+
+/* ── Finance ── */
+.fin-row{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-bottom:1px solid var(--bd)}
+.fin-row:last-child{border-bottom:none}
+
+/* ── Resource link ── */
+.rl{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--bd)}
+.rl:last-child{border-bottom:none}
+.rl:hover{background:var(--bg)}
+
+/* ── Expert card ── */
+.exp-card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);padding:14px 16px;margin-bottom:10px}
+
+/* ── Countdown hero ── */
+.hero{background:linear-gradient(135deg,#1C3D5A 0%,#0D2235 100%);border-radius:var(--r);padding:18px 22px;color:#fff;margin-bottom:12px;position:relative;overflow:hidden}
+.hero::before{content:'🎬';position:absolute;right:-8px;top:-8px;font-size:90px;opacity:.05}
+.hero-days{font-size:52px;font-weight:700;line-height:1;font-family:'SF Mono','Courier New',monospace}
+.hero-sub{font-size:12px;opacity:.65;margin-top:4px}
+.hero-urg{margin-top:12px;font-size:12px;font-weight:600;padding:5px 12px;border-radius:20px;display:inline-flex;align-items:center;gap:5px}
+
+/* ── Sponsor ── */
+.sp-card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);margin-bottom:10px;overflow:hidden}
+
+/* ── Scrollbar ── */
+::-webkit-scrollbar{width:4px}
+::-webkit-scrollbar-thumb{background:var(--bd2);border-radius:2px}
+
+/* ── Mobile ── */
+
+/* ── Mobile Bottom Nav ── */
+.mob-nav{display:none;position:fixed;bottom:0;left:0;right:0;background:var(--sf);border-top:1px solid var(--bd);z-index:300;padding:0;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.mob-nav-inner{display:flex;min-width:max-content;padding:0 4px}
+.mn-item{display:flex;flex-direction:column;align-items:center;padding:8px 12px;font-size:9px;color:var(--tx3);cursor:pointer;gap:3px;white-space:nowrap;transition:color .15s;border-top:2px solid transparent}
+.mn-item.on{color:var(--acc);border-top-color:var(--acc)}
+.mn-item .ic{font-size:18px}
+.mob-header{display:none;position:fixed;top:0;left:0;right:0;background:var(--sf);border-bottom:1px solid var(--bd);padding:10px 16px;z-index:300;align-items:center;justify-content:space-between;gap:10px}
+.mob-header h1{font-size:14px;font-weight:700}
+.mob-pgw{display:flex;align-items:center;gap:6px}
+@media(max-width:640px){
+  .sb{display:none!important}
+  .mob-nav{display:block}
+  .mob-header{display:flex}
+  .topbar{display:none}
+  .app{flex-direction:column}
+  .main{padding-top:54px;padding-bottom:70px}
+  .content{padding:12px}
+  .hero-days{font-size:38px}
+  .dcg{grid-template-columns:repeat(2,1fr)!important}
+}
+
+@media(max-width:640px){
+  .sb{display:none}
+  .content{padding:12px}
+  .dcg{grid-template-columns:repeat(2,1fr)}
+  .hero-days{font-size:38px}
+}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<!-- Mobile Header -->
+<div class="mob-header" id="mob-hdr">
+  <div>
+    <div style="font-size:14px;font-weight:700">🎬 Thesis Hub</div>
+    <div class="tb-sub" id="mob-sub" style="font-size:10px;color:var(--tx3)">0/116 · เหลือ 44 วัน</div>
+  </div>
+  <div class="mob-pgw">
+    <div class="pgb"><div class="pgf" id="mob-gpf" style="width:0%"></div></div>
+    <span style="font-size:11px;color:var(--gn);font-weight:700;font-family:&#39;SF Mono&#39;,&#39;Courier New&#39;,monospace" id="mob-gpct">0%</span>
+    <button class="btn btn-g btn-sm" onclick="oi(&#39;m-task&#39;);document.getElementById(&#39;ft-k&#39;).value=&#39;group&#39;;onTK()">＋</button>
+  </div>
+</div>
+
+<!-- Mobile Bottom Nav -->
+<div class="mob-nav">
+  <div class="mob-nav-inner">
+    <div class="mn-item on" data-p="dash" onclick="sp(&#39;dash&#39;)"><span class="ic">🏠</span>หน้าแรก</div>
+    <div class="mn-item" data-p="cal" onclick="sp(&#39;cal&#39;)"><span class="ic">📅</span>ปฏิทิน</div>
+    <div class="mn-item" data-p="timeline" onclick="sp(&#39;timeline&#39;)"><span class="ic">⏱️</span>Timeline</div>
+    <div class="mn-item" data-p="members" onclick="sp(&#39;members&#39;)"><span class="ic">👥</span>สมาชิก</div>
+    <div class="mn-item" data-p="checklist" onclick="sp(&#39;checklist&#39;)"><span class="ic">✅</span>Checklist</div>
+    <div class="mn-item" data-p="inno" onclick="sp(&#39;inno&#39;)"><span class="ic">🎪</span>Inno Day</div>
+    <div class="mn-item" data-p="experts" onclick="sp(&#39;experts&#39;)"><span class="ic">🎓</span>ผู้ทรง</div>
+    <div class="mn-item" data-p="sponsors" onclick="sp(&#39;sponsors&#39;)"><span class="ic">🤝</span>Sponsors</div>
+    <div class="mn-item" data-p="crew" onclick="sp(&#39;crew&#39;)"><span class="ic">🎬</span>Crew</div>
+    <div class="mn-item" data-p="finance" onclick="sp(&#39;finance&#39;)"><span class="ic">💰</span>การเงิน</div>
+    <div class="mn-item" data-p="resources" onclick="sp(&#39;resources&#39;)"><span class="ic">📁</span>Links</div>
+    <div class="mn-item" data-p="research" onclick="sp(&#39;research&#39;)"><span class="ic">🔬</span>Research</div>
+    <div class="mn-item" data-p="checkin" onclick="sp(&#39;checkin&#39;)"><span class="ic">🟢</span>Check-in</div>
+    <div class="mn-item" data-p="notify" onclick="sp(&#39;notify&#39;)"><span class="ic">🔔</span>แจ้งเตือน</div>
+  </div>
+</div>
+
+<div class="app">
+
+<!-- ════ SIDEBAR ════ -->
+<nav class="sb">
+  <div class="sb-logo">
+    <h1>🎬 Thesis Hub</h1>
+    <p id="sb-date">19 มี.ค. 2569</p>
+  </div>
+  <div class="sb-sec">ภาพรวม</div>
+  <div class="si on" data-p="dash" onclick="sp(&#39;dash&#39;)"><span class="ic">🏠</span>Dashboard</div>
+  <div class="si" data-p="cal" onclick="sp(&#39;cal&#39;)"><span class="ic">📅</span>ปฏิทิน</div>
+  <div class="sb-sec">งาน</div>
+  <div class="si" data-p="timeline" onclick="sp(&#39;timeline&#39;)"><span class="ic">⏱️</span>Timeline<span class="sbdg" id="od-b" style="display:none"></span></div>
+  <div class="si" data-p="members" onclick="sp(&#39;members&#39;)"><span class="ic">👥</span>สมาชิก</div>
+  <div class="si" data-p="checklist" onclick="sp(&#39;checklist&#39;)"><span class="ic">✅</span>Checklist</div>
+  <div class="si" data-p="inno" onclick="sp(&#39;inno&#39;)"><span class="ic">🎪</span>Innovation Day</div>
+  <div class="sb-sec">ผู้คน</div>
+  <div class="si" data-p="experts" onclick="sp(&#39;experts&#39;)"><span class="ic">🎓</span>ผู้ทรงคุณวุฒิ</div>
+  <div class="si" data-p="sponsors" onclick="sp(&#39;sponsors&#39;)"><span class="ic">🤝</span>Sponsors</div>
+  <div class="si" data-p="crew" onclick="sp(&#39;crew&#39;)"><span class="ic">🎬</span>Crew</div>
+  <div class="sb-sec">ข้อมูล</div>
+  <div class="si" data-p="finance" onclick="sp(&#39;finance&#39;)"><span class="ic">💰</span>การเงิน</div>
+  <div class="si" data-p="resources" onclick="sp(&#39;resources&#39;)"><span class="ic">📁</span>Resources</div>
+  <div class="si" data-p="research" onclick="sp(&#39;research&#39;)"><span class="ic">🔬</span>Research</div>
+  <div class="sb-sec">เครื่องมือ</div>
+  <div class="si" data-p="checkin" onclick="sp(&#39;checkin&#39;)"><span class="ic">🟢</span>Check-in</div>
+  <div class="si" data-p="notify" onclick="sp(&#39;notify&#39;)"><span class="ic">🔔</span>แจ้งเตือน</div>
+  <div style="padding:12px 10px;margin-top:auto;border-top:1px solid var(--bd)">
+    <button class="btn btn-h btn-sm" style="width:100%;margin-bottom:5px" onclick="doExport()">📤 Export</button>
+    <button class="btn btn-h btn-sm" style="width:100%" onclick="oi(&#39;m-imp&#39;)">📥 Import</button>
+  </div>
+</nav>
+
+<!-- ════ MAIN ════ -->
+<div class="main">
+  <div class="topbar">
+    <div><div class="tb-title" id="tb-t">🏠 Dashboard</div><div class="tb-sub" id="tb-s">0/116 · เหลือ 44 วัน</div></div>
+    <div style="display:flex;align-items:center;gap:10px">
+      <div class="pgw"><div class="pgb"><div class="pgf" id="gpf" style="width:0%"></div></div><span style="font-size:11px;color:var(--gn);font-weight:700;font-family:&#39;SF Mono&#39;,&#39;Courier New&#39;,monospace" id="gpct">0%</span></div>
+      <button class="btn btn-g btn-sm" onclick="oi(&#39;m-task&#39;)">＋ งาน</button>
+    </div>
+  </div>
+  <div class="content">
+    <div id="p-dash" class="panel on">
+  <div class="hero">
+    <div style="font-size:10px;font-weight:700;opacity:.55;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">⏳ นับถอยหลัง Innovation Day</div>
+    <div class="hero-days">44</div>
+    <div class="hero-sub">วัน · 2–3 พ.ค. 2569 &nbsp;|&nbsp; ปัจฉิม Cinema อีก 48 วัน (6 พ.ค.)</div>
+    <div class="hero-urg" style="background:#1E5C2A25;color:#1E5C2A;border:1px solid #1E5C2A40">⏰ วางแผนให้ดี</div>
+  </div>
+  <div class="dcg">
+    <div class="dc g"><div class="dn">0%</div><div class="dl">ความคืบหน้า</div></div>
+    <div class="dc r"><div class="dn">0</div><div class="dl">เกินกำหนด</div></div>
+    <div class="dc d"><div class="dn">0/116</div><div class="dl">งานเสร็จ</div></div>
+    <div class="dc b"><div class="dn">0/?</div><div class="dl">ผู้ทรง Confirmed</div></div>
+  </div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
+    <div class="card">
+      <div class="ch"><h2>📊 Progress แต่ละหมวด</h2></div>
+      <div style="padding:12px">
+        <div class="pr"><div class="pl"><span style="font-weight:600;color:#1E5C2A">🔬 วิจัย</span><span style="font-weight:700;color:#1E5C2A;font-family:&#39;SF Mono&#39;,&#39;Courier New&#39;,monospace">0%</span></div><div class="pb"><div class="pf" style="width:0%;background:#1E5C2A"></div></div></div><div class="pr"><div class="pl"><span style="font-weight:600;color:#1A5098">📊 Pitch Deck</span><span style="font-weight:700;color:#1A5098;font-family:&#39;SF Mono&#39;,&#39;Courier New&#39;,monospace">0%</span></div><div class="pb"><div class="pf" style="width:0%;background:#1A5098"></div></div></div><div class="pr"><div class="pl"><span style="font-weight:600;color:#8A6412">🎬 Pilot</span><span style="font-weight:700;color:#8A6412;font-family:&#39;SF Mono&#39;,&#39;Courier New&#39;,monospace">0%</span></div><div class="pb"><div class="pf" style="width:0%;background:#8A6412"></div></div></div><div class="pr"><div class="pl"><span style="font-weight:600;color:#5C2E7A">🎪 Inno Day</span><span style="font-weight:700;color:#5C2E7A;font-family:&#39;SF Mono&#39;,&#39;Courier New&#39;,monospace">0%</span></div><div class="pb"><div class="pf" style="width:0%;background:#5C2E7A"></div></div></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="ch"><h2>⚠️ งานเกินกำหนด</h2><span style="font-size:11px;color:var(--red)">0 รายการ</span></div>
+      <div style="padding:0 12px"><div style="padding:10px;text-align:center;color:var(--tx3);font-size:13px">🎉 ไม่มีงานเกินกำหนด</div></div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>👥 ความคืบหน้ารายบุคคล</h2></div>
+    <div style="padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px">
+      <div style="background:#FEF3EB;border:1.5px solid #C0581030;border-radius:8px;padding:10px 11px">
+          <div style="font-size:13px;font-weight:700;color:#C05810">🍑 แก้ม</div>
+          <div style="font-size:11px;color:var(--tx3);margin-top:1px">0/5 งาน</div>
+          
+          <div style="height:4px;background:rgba(0,0,0,0.1);border-radius:2px;margin-top:6px;overflow:hidden"><div style="width:0%;height:100%;background:#C05810;border-radius:2px"></div></div>
+        </div><div style="background:#EAF6F0;border:1.5px solid #1A704830;border-radius:8px;padding:10px 11px">
+          <div style="font-size:13px;font-weight:700;color:#1A7048">🌿 ออม</div>
+          <div style="font-size:11px;color:var(--tx3);margin-top:1px">0/5 งาน</div>
+          
+          <div style="height:4px;background:rgba(0,0,0,0.1);border-radius:2px;margin-top:6px;overflow:hidden"><div style="width:0%;height:100%;background:#1A7048;border-radius:2px"></div></div>
+        </div><div style="background:#FCE4EC;border:1.5px solid #C2185B30;border-radius:8px;padding:10px 11px">
+          <div style="font-size:13px;font-weight:700;color:#C2185B">🥟 เกี๊ยว</div>
+          <div style="font-size:11px;color:var(--tx3);margin-top:1px">0/6 งาน</div>
+          
+          <div style="height:4px;background:rgba(0,0,0,0.1);border-radius:2px;margin-top:6px;overflow:hidden"><div style="width:0%;height:100%;background:#C2185B;border-radius:2px"></div></div>
+        </div><div style="background:#E3F2FD;border:1.5px solid #1565C030;border-radius:8px;padding:10px 11px">
+          <div style="font-size:13px;font-weight:700;color:#1565C0">🐠 กลีบบัว</div>
+          <div style="font-size:11px;color:var(--tx3);margin-top:1px">0/10 งาน</div>
+          
+          <div style="height:4px;background:rgba(0,0,0,0.1);border-radius:2px;margin-top:6px;overflow:hidden"><div style="width:0%;height:100%;background:#1565C0;border-radius:2px"></div></div>
+        </div><div style="background:#F0F0F0;border:1.5px solid #1A1A1A30;border-radius:8px;padding:10px 11px">
+          <div style="font-size:13px;font-weight:700;color:#1A1A1A">👾 มี่</div>
+          <div style="font-size:11px;color:var(--tx3);margin-top:1px">0/7 งาน</div>
+          
+          <div style="height:4px;background:rgba(0,0,0,0.1);border-radius:2px;margin-top:6px;overflow:hidden"><div style="width:0%;height:100%;background:#1A1A1A;border-radius:2px"></div></div>
+        </div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>🏁 Milestones สำคัญ</h2></div>
+    <div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">📋</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">🎤 Present</div><div style="font-size:11px;color:var(--tx3)">24 มี.ค. 2569</div></div>
+        <span class="tg tg-od">5 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">🎓</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">Final ผู้ทรง</div><div style="font-size:11px;color:var(--tx3)">1 เม.ย. 2569</div></div>
+        <span class="tg tg-warn">13 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">🎬</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">Pitch Deck + Pilot เสร็จ</div><div style="font-size:11px;color:var(--tx3)">5 เม.ย. 2569</div></div>
+        <span class="tg tg-dl">17 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">📌</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">แจ้งจบ</div><div style="font-size:11px;color:var(--tx3)">8 เม.ย. 2569</div></div>
+        <span class="tg tg-dl">20 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">✅</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">วิจัย + Presentation เสร็จ</div><div style="font-size:11px;color:var(--tx3)">19 เม.ย. 2569</div></div>
+        <span class="tg tg-dl">31 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">🏆</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">🏆 ALL FINAL — พรีเซ้นท์ + ส่งวิจัยทุกอย่าง</div><div style="font-size:11px;color:var(--tx3)">21 เม.ย. 2569</div></div>
+        <span class="tg tg-dl">33 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">📦</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">จัดของ 4 ทุ่ม</div><div style="font-size:11px;color:var(--tx3)">1 พ.ค. 2569</div></div>
+        <span class="tg tg-dl">43 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">🎪</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">Innovation Day</div><div style="font-size:11px;color:var(--tx3)">2 พ.ค. 2569</div></div>
+        <span class="tg tg-dl">44 วัน</span>
+      </div><div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">🎓</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">ปัจฉิม Cinema</div><div style="font-size:11px;color:var(--tx3)">6 พ.ค. 2569</div></div>
+        <span class="tg tg-dl">48 วัน</span>
+      </div></div>
+  </div></div>
+    <div id="p-cal" class="panel"></div>
+    <div id="p-timeline" class="panel"></div>
+    <div id="p-members" class="panel"></div>
+    <div id="p-checklist" class="panel"></div>
+    <div id="p-inno" class="panel"></div>
+    <div id="p-experts" class="panel"></div>
+    <div id="p-sponsors" class="panel"></div>
+    <div id="p-crew" class="panel"></div>
+    <div id="p-finance" class="panel"></div>
+    <div id="p-resources" class="panel"></div>
+    <div id="p-research" class="panel"></div>
+    <div id="p-checkin" class="panel"></div>
+    <div id="p-notify" class="panel"></div>
+  </div>
+</div>
+</div>
+
+<!-- ═══ MODALS ═══ -->
+<div class="ov h" id="m-task">
+<div class="mo">
+  <div class="moh"><h3 id="mt-t">เพิ่มงาน</h3><button onclick="cm(&#39;m-task&#39;)" style="font-size:17px;color:var(--tx3)">✕</button></div>
+  <div class="mob">
+    <input type="hidden" id="et-id">
+    <div class="fg"><label class="fl">ชื่องาน *</label><input class="fi" id="ft-n" placeholder="ชื่องาน..."></div>
+    <div class="fg"><label class="fl">ประเภท</label>
+      <select class="fi fsel" id="ft-k" onchange="onTK()">
+        <option value="group">📅 กลุ่ม (Timeline)</option>
+        <option value="individual">👤 รายบุคคล</option>
+        <option value="checklist">✅ Checklist</option>
+      </select>
+    </div>
+    <div class="fg" id="fg-d"><label class="fl">วันที่</label><input class="fi" type="date" id="ft-date"></div>
+    <div class="fg" id="fg-dl" style="display:none"><label class="fl">Deadline</label><input class="fi" type="date" id="ft-dl"></div>
+    <div class="fg" id="fg-cat" style="display:none"><label class="fl">หมวด</label>
+      <select class="fi fsel" id="ft-cat">
+        <option value="research">🔬 วิจัย</option>
+        <option value="pitchdeck">📊 Pitch Deck</option>
+        <option value="pilot">🎬 Pilot</option>
+        <option value="inno">🎪 Innovation Day</option>
+        <option value="general">📋 ทั่วไป</option>
+      </select>
+    </div>
+    <div class="fg" id="fg-who" style="display:none"><label class="fl">ผู้รับผิดชอบ</label><div style="display:flex;flex-wrap:wrap;gap:5px" id="ft-who"></div></div>
+    <div class="fg"><label class="fl">Note</label><input class="fi" id="ft-note" placeholder="(ถ้ามี)"></div>
+  </div>
+  <div class="mof"><button class="btn btn-h" onclick="cm(&#39;m-task&#39;)">ยกเลิก</button><button class="btn btn-g" onclick="saveTask()">💾 บันทึก</button></div>
+</div>
+</div>
+
+<div class="ov h" id="m-exp">
+<div class="mo">
+  <div class="moh"><h3 id="me-t">เพิ่มผู้ทรงคุณวุฒิ</h3><button onclick="cm(&#39;m-exp&#39;)" style="font-size:17px;color:var(--tx3)">✕</button></div>
+  <div class="mob">
+    <input type="hidden" id="ee-id">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="fg"><label class="fl">ชื่อ-นามสกุล *</label><input class="fi" id="ee-name" placeholder="ดร.ชื่อ..."></div>
+      <div class="fg"><label class="fl">ตำแหน่ง/สังกัด</label><input class="fi" id="ee-pos"></div>
+    </div>
+    <div class="fg"><label class="fl">ความเชี่ยวชาญ</label><input class="fi" id="ee-field"></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="fg"><label class="fl">เบอร์โทร</label><input class="fi" id="ee-phone"></div>
+      <div class="fg"><label class="fl">Email</label><input class="fi" id="ee-email"></div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="fg"><label class="fl">วันนัด</label><input class="fi" type="date" id="ee-date"></div>
+      <div class="fg"><label class="fl">วิธีมา</label>
+        <select class="fi fsel" id="ee-mode"><option value="tbd">❓ TBD</option><option value="onsite">📍 Onsite</option><option value="online">💻 Online</option></select>
+      </div>
+    </div>
+    <div class="fg"><label class="fl">สถานะ</label>
+      <select class="fi fsel" id="ee-st"><option value="idea">💡 ยังไม่ติดต่อ</option><option value="contact">📞 ติดต่ออยู่</option><option value="wait">⏳ รอตอบ</option><option value="confirmed">✅ Confirmed</option><option value="no">❌ ไม่ได้</option></select>
+    </div>
+    <div class="fg"><label class="fl">ผู้รับผิดชอบ</label>
+      <select class="fi fsel" id="ee-own"><option value="">-</option><option value="gam">แก้ม</option><option value="lk">เกี๊ยว</option><option value="aom">ออม</option><option value="gb">กลีบบัว</option><option value="mii">มี่</option></select>
+    </div>
+    <div class="fg"><label class="fl">Note</label><textarea class="fi fita" id="ee-note" rows="2"></textarea></div>
+  </div>
+  <div class="mof"><button class="btn btn-h" onclick="cm(&#39;m-exp&#39;)">ยกเลิก</button><button class="btn btn-g" onclick="saveExp()">💾 บันทึก</button></div>
+</div>
+</div>
+
+<div class="ov h" id="m-imp">
+<div class="mo">
+  <div class="moh"><h3>📥 Import ข้อมูล</h3><button onclick="cm(&#39;m-imp&#39;)" style="font-size:17px;color:var(--tx3)">✕</button></div>
+  <div class="mob">
+    <p style="font-size:13px;color:var(--tx2);margin-bottom:8px">วาง JSON จาก Export</p>
+    <textarea class="fi fita" id="imp-txt" rows="8"></textarea>
+    <p style="font-size:11px;color:var(--red);margin-top:6px">⚠️ จะเขียนทับข้อมูลปัจจุบัน</p>
+  </div>
+  <div class="mof"><button class="btn btn-h" onclick="cm(&#39;m-imp&#39;)">ยกเลิก</button><button class="btn btn-g" onclick="doImport()">Import</button></div>
+</div>
+</div>
+
+<div class="ov h" id="m-cal-day">
+<div class="mo">
+  <div class="moh"><h3 id="mcd-t">วันที่...</h3><button onclick="cm(&#39;m-cal-day&#39;)" style="font-size:17px;color:var(--tx3)">✕</button></div>
+  <div class="mob" id="mcd-body"></div>
+</div>
+</div>
+
+<script>
+// ═══════════════════════════════════════════
+// CONFIG
+// ═══════════════════════════════════════════
+const MB={
+  gam:{name:"แก้ม",en:"Gam",e:"🍑",c:"#C05810",bg:"#FEF3EB",email:"patcharanya2004@gmail.com"},
+  aom:{name:"ออม", en:"Aom",e:"🌿",c:"#1A7048",bg:"#EAF6F0",email:"yodkaewmananchaya@gmail.com"},
+  lk: {name:"เกี๊ยว",en:"LK",e:"🥟",c:"#C2185B",bg:"#FCE4EC",email:"lookkaewpiyapongsiri@gmail.com"},
+  gb: {name:"กลีบบัว",en:"GB",e:"🐠",c:"#1565C0",bg:"#E3F2FD",email:"kanyarat.petsangsri@gmail.com"},
+  mii:{name:"มี่", en:"Mii",e:"👾",c:"#1A1A1A",bg:"#F0F0F0",email:"thakdanai.mii@g.swu.ac.th"},
+};
+
+// Thai public holidays (relevant period)
+const HOL={
+  "2026-04-06":"วันจักรี 🔱",
+  "2026-04-13":"วันสงกรานต์ 💦",
+  "2026-04-14":"วันสงกรานต์ 💦",
+  "2026-04-15":"วันสงกรานต์ 💦",
+  "2026-05-01":"วันแรงงาน 👷",
+  "2026-05-04":"วันฉัตรมงคล 👑",
+  "2026-05-22":"วิสาขบูชา ☸️",
+};
+
+const TM=["ม.ค.","ก.พ.","มี.ค.","เม.ย.","พ.ค.","มิ.ย.","ก.ค.","ส.ค.","ก.ย.","ต.ค.","พ.ย.","ธ.ค."];
+const TH_MON=["มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
+const TDW=["อา","จ","อ","พ","พฤ","ศ","ส"];
+const TODAY=(()=>{const d=new Date();d.setHours(0,0,0,0);return d;})();
+const pD=s=>new Date(s+"T00:00:00");
+const isOD=s=>s&&pD(s)<TODAY;
+const isTD=s=>s&&pD(s).getTime()===TODAY.getTime();
+const fD=s=>{if(!s)return"—";const d=pD(s);return`${d.getDate()} ${TM[d.getMonth()]} ${d.getFullYear()+543}`;};
+const uid=()=>"x"+Date.now()+Math.random().toString(36).slice(2,4);
+const esc=s=>(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+const todayStr=TODAY.toISOString().split("T")[0];
+const INNO="2026-05-02", FINAL="2026-05-06";
+const daysLeft=t=>{return Math.ceil((pD(t)-TODAY)/86400000);};
+
+// ═══════════════════════════════════════════
+// INITIAL DATA
+// ═══════════════════════════════════════════
+const INIT={
+  tasks:[
+    // GROUP
+    {id:"g01",kind:"group",date:"2026-03-18",name:"นัดทำงานกลุ่ม",done:false},
+    {id:"g02",kind:"group",date:"2026-03-18",name:"เริ่มกลับมาทำวิจัย",done:false},
+    {id:"g03",kind:"group",date:"2026-03-18",name:"เริ่มติดต่อหาผู้ทรง",done:false},
+    {id:"g04",kind:"group",date:"2026-03-18",name:"หาสปอนวันงาน",done:false},
+    {id:"g05",kind:"group",date:"2026-03-19",name:"ร่างหัวข้อ Presentation + Pitch Deck",done:false},
+    {id:"g06",kind:"group",date:"2026-03-19",name:"เปิด Social Media + ร่าง content",done:false},
+    {id:"g07",kind:"group",date:"2026-03-19",name:"ตัวอย่าง Pitch Deck ที่ดี",done:false},
+    {id:"g08",kind:"group",date:"2026-03-20",name:"Subtitle + Logo หนัง + Font + Template",done:false},
+    {id:"g09",kind:"group",date:"2026-03-21",name:"เริ่มทำ Presentation",done:false},
+    {id:"g10",kind:"group",date:"2026-03-22",name:"ไปดูพี่หลุยตัด — confirm วันเสร็จ",done:false},
+    {id:"g11",kind:"group",date:"2026-03-22",name:"เริ่มติดต่อผู้ทรง + สรุปเงิน",done:false},
+    {id:"g12",kind:"group",date:"2026-03-22",name:"ออกแบบปก + รวบรวมรูป",done:false},
+    {id:"g13",kind:"group",date:"2026-03-23",name:"นัดทำงานกลุ่ม + คุยกับอุ้ย",done:false},
+    {id:"g14",kind:"group",date:"2026-03-23",name:"Presentation เสร็จ + ทำปก",done:false},
+    {id:"g15",kind:"group",date:"2026-03-24",name:"🎤 Present",done:false},
+    {id:"g16",kind:"group",date:"2026-03-24",name:"ปัจฉิม (ครั้งที่ 1)",done:false},
+    {id:"g17",kind:"group",date:"2026-03-25",name:"ถ่ายรูปเล่ม + คุยงานกลุ่ม",done:false},
+    {id:"g18",kind:"group",date:"2026-03-26",name:"เริ่มคิดกิจกรรม Innovation Day",done:false},
+    {id:"g19",kind:"group",date:"2026-03-26",name:"Draft 2 วิจัย",done:false},
+    {id:"g20",kind:"group",date:"2026-03-26",name:"ติดต่อขอห้อง cinema (Onsite 10/4)",done:false},
+    {id:"g21",kind:"group",date:"2026-03-27",name:"นัดทำงานกลุ่ม รีเช็ค + ดูคลิป",done:false},
+    {id:"g22",kind:"group",date:"2026-03-28",name:"ไปดูพี่หลุยส์ตัด",done:false},
+    {id:"g23",kind:"group",date:"2026-03-29",name:"Update Pitch Deck",done:false},
+    {id:"g24",kind:"group",date:"2026-03-30",name:"Draft 3 วิจัย + ตามสรุปส่งส่วนกลาง",done:false},
+    {id:"g25",kind:"group",date:"2026-03-31",name:"Sound + Colorist",done:false},
+    {id:"g26",kind:"group",date:"2026-04-01",name:"Final ผู้ทรง + ทำบัตรเชิญ",done:false},
+    {id:"g27",kind:"group",date:"2026-04-02",name:"Final Export Pilot + จัดคิวผู้ทรง",done:false},
+    {id:"g28",kind:"group",date:"2026-04-03",name:"อัพเดทวิจัย",done:false},
+    {id:"g29",kind:"group",date:"2026-04-04",name:"รีเช็คข้อมูลหนังสือรุ่น",done:false},
+    {id:"g30",kind:"group",date:"2026-04-05",name:"🏁 Pitch Deck + Pilot เสร็จ ✓",done:false},
+    {id:"g31",kind:"group",date:"2026-04-05",name:"Deadline ข้อมูลหนังสือรุ่น",done:false},
+    {id:"g32",kind:"group",date:"2026-04-06",name:"ติดต่อสปอนครบ รีเช็ค",done:false},
+    {id:"g33",kind:"group",date:"2026-04-07",name:"นัดคุยกับอาจารย์",done:false},
+    {id:"g34",kind:"group",date:"2026-04-08",name:"แจ้งจบ + นัดทำงานรีเช็คทุกอย่าง",done:false},
+    {id:"g35",kind:"group",date:"2026-04-09",name:"เริ่มนัดผู้ทรง + ถอดบทสัมภาษณ์",done:false},
+    {id:"g36",kind:"group",date:"2026-04-10",name:"นัดผู้ทรง + ถอดบทสัมภาษณ์",done:false},
+    {id:"g37",kind:"group",date:"2026-04-11",name:"นัดผู้ทรง + ถอดบทสัมภาษณ์",done:false},
+    {id:"g38",kind:"group",date:"2026-04-12",name:"นัดผู้ทรง + ถอดบทสัมภาษณ์",done:false},
+    {id:"g39",kind:"group",date:"2026-04-13",name:"นัดผู้ทรง + ถอดบทสัมภาษณ์",done:false},
+    {id:"g40",kind:"group",date:"2026-04-14",name:"นัดผู้ทรง + ถอดบทสัมภาษณ์",done:false},
+    {id:"g41",kind:"group",date:"2026-04-15",name:"นัดผู้ทรงวันสุดท้าย + ถอดบท",done:false},
+    {id:"g42",kind:"group",date:"2026-04-16",name:"อัพเดทวิจัย + เริ่มทำ Presentation + นัดอาจารย์",done:false},
+    {id:"g43",kind:"group",date:"2026-04-17",name:"🏁 ถอดบทสัมภาษณ์เสร็จ ✓",done:false},
+    {id:"g44",kind:"group",date:"2026-04-18",name:"ทำวิจัย",done:false},
+    {id:"g45",kind:"group",date:"2026-04-19",name:"🏁 วิจัยเสร็จ ✓",done:false},
+    {id:"g46",kind:"group",date:"2026-04-19",name:"🏁 Presentation เสร็จ ✓",done:false},
+    {id:"g47",kind:"group",date:"2026-04-20",name:"รีเช็คทุกอย่าง",done:false},
+    {id:"g48",kind:"group",date:"2026-04-21",name:"🏆🏆 ALL FINAL — พรีเซ้นท์ + ส่งวิจัย + ส่งทุกอย่าง ⚠️ DEADLINE",done:false},
+    {id:"g49",kind:"group",date:"2026-04-22",name:"เริ่มเตรียมกิจกรรม + รีเช็คของวันงาน",done:false},
+    {id:"g50",kind:"group",date:"2026-04-30",name:"🏁 กิจกรรมเสร็จ ✓",done:false},
+    {id:"g51",kind:"group",date:"2026-05-01",name:"📦 จัดของ เริ่ม 4 ทุ่ม",done:false},
+    {id:"g52",kind:"group",date:"2026-05-02",name:"🎪 Innovation Day วันที่ 1",done:false},
+    {id:"g53",kind:"group",date:"2026-05-03",name:"🎪 Innovation Day วันที่ 2",done:false},
+    {id:"g54",kind:"group",date:"2026-05-06",name:"🎓 ปัจฉิม Cinema",done:false},
+    // INDIVIDUAL
+    {id:"i01",kind:"individual",dl:"2026-03-20",name:"Logo",who:["aom"],done:false},
+    {id:"i02",kind:"individual",dl:"2026-03-19",name:"Social Media",who:["lk"],done:false},
+    {id:"i03",kind:"individual",dl:"2026-03-22",name:"Poster + Timeline + Slide + งบประมาณ",who:["lk"],done:false},
+    {id:"i04",kind:"individual",dl:"2026-03-23",name:"Slide Present",who:["lk"],done:false},
+    {id:"i05",kind:"individual",dl:"2026-03-26",name:"Plan งานส่วนกลาง",who:["gb"],done:false},
+    {id:"i06",kind:"individual",dl:"2026-03-26",name:"ติดต่อขอห้อง Onsite cinema",who:["gam"],done:false},
+    {id:"i07",kind:"individual",dl:"2026-03-28",name:"ไปดูการตัดต่อ",who:["lk"],done:false},
+    {id:"i08",kind:"individual",dl:"2026-03-30",name:"ข้อมูลที่ต้องส่งส่วนกลาง [GB+Mii]",who:["gb","mii"],done:false},
+    {id:"i09",kind:"individual",dl:"2026-04-01",name:"ติดต่อผู้ทรงที่รู้จัก + เพื่อนแนะนำ",who:["gam"],done:false},
+    {id:"i10",kind:"individual",dl:"2026-04-01",name:"ติดต่อผู้ทรง → ส่งให้แก้มถ้าไม่รู้จัก",who:["aom"],done:false},
+    {id:"i11",kind:"individual",dl:"2026-04-01",name:"ติดต่อผู้ทรง → ส่งให้แก้มถ้าไม่รู้จัก",who:["lk"],done:false},
+    {id:"i12",kind:"individual",dl:"2026-04-01",name:"ติดต่อผู้ทรง → ส่งให้แก้มถ้าไม่รู้จัก [GB+Mii]",who:["gb","mii"],done:false},
+    {id:"i13",kind:"individual",dl:"2026-04-02",name:"จัดคิวผู้ทรง + คำถาม",who:["gam"],done:false},
+    {id:"i14",kind:"individual",dl:"2026-04-02",name:"Proof Subtitle",who:["aom"],done:false},
+    {id:"i15",kind:"individual",dl:"2026-04-05",name:"ตกแต่ง Pitch Deck",who:["gam"],done:false},
+    {id:"i16",kind:"individual",dl:"2026-04-05",name:"ข้อมูลใน Pitch Deck [GB+Mii]",who:["gb","mii"],done:false},
+    {id:"i17",kind:"individual",dl:"2026-04-06",name:"ติดต่อสปอน + สรุปสิ่งที่เขาต้องการ",who:["gam"],done:false},
+    {id:"i18",kind:"individual",dl:"2026-04-06",name:"หาสปอน + กิจกรรม → ส่งให้แก้ม",who:["aom"],done:false},
+    {id:"i19",kind:"individual",dl:"2026-04-06",name:"หาสปอน + กิจกรรม → ส่งให้แก้ม",who:["lk"],done:false},
+    {id:"i20",kind:"individual",dl:"2026-04-06",name:"หาสปอน + กิจกรรม [GB+Mii]",who:["gb","mii"],done:false},
+    {id:"i21",kind:"individual",dl:"2026-04-07",name:"นัดคุยให้อาจารย์ดูเล่มวิจัย",who:["gb"],done:false},
+    {id:"i22",kind:"individual",dl:"2026-04-07",name:"รวบรวมข้อมูล Pre-Pro [GB+Mii]",who:["gb","mii"],done:false},
+    {id:"i23",kind:"individual",dl:"2026-04-10",name:"เอาเล่มวิจัยปรึกษาแม่",who:["gb"],done:false},
+    {id:"i24",kind:"individual",dl:"2026-04-19",name:"Proof เล่มวิจัยถูกต้อง",who:["gb"],done:false},
+    {id:"i25",kind:"individual",dl:"2026-04-19",name:"Proof ข้อมูลในวิจัย ตอบคำถามได้",who:["mii"],done:false},
+    {id:"i26",kind:"individual",dl:"2026-04-19",name:"เล่มวิจัย + คำถามวิจัย [GB+Mii]",who:["gb","mii"],done:false},
+    {id:"i27",kind:"individual",dl:"2026-04-30",name:"จัดการกิจกรรมวันงาน",who:["aom"],done:false},
+    // CHECKLIST
+    {id:"c01",kind:"checklist",cat:"research",name:"หัวข้อวิจัย",done:false},
+    {id:"c02",kind:"checklist",cat:"research",name:"บทนำ (Introduction)",done:false},
+    {id:"c03",kind:"checklist",cat:"research",name:"วัตถุประสงค์การวิจัย",done:false},
+    {id:"c04",kind:"checklist",cat:"research",name:"ขอบเขตการวิจัย",done:false},
+    {id:"c05",kind:"checklist",cat:"research",name:"กรอบแนวคิด (Conceptual Framework)",done:false},
+    {id:"c06",kind:"checklist",cat:"research",name:"ทฤษฎีที่เกี่ยวข้อง",done:false},
+    {id:"c07",kind:"checklist",cat:"research",name:"งานวิจัยที่เกี่ยวข้อง",done:false},
+    {id:"c08",kind:"checklist",cat:"research",name:"วิธีดำเนินการวิจัย",done:false},
+    {id:"c09",kind:"checklist",cat:"research",name:"ถอดบทสัมภาษณ์ผู้ทรง",done:false},
+    {id:"c10",kind:"checklist",cat:"research",name:"ผลการวิจัย + วิเคราะห์",done:false},
+    {id:"c11",kind:"checklist",cat:"research",name:"สรุปและอภิปรายผล",done:false},
+    {id:"c12",kind:"checklist",cat:"research",name:"บรรณานุกรม / References",done:false},
+    {id:"c13",kind:"checklist",cat:"research",name:"บทคัดย่อ (TH + EN)",done:false},
+    {id:"c14",kind:"checklist",cat:"pitchdeck",name:"โครงสร้าง Pitch Deck ครบ",done:false},
+    {id:"c15",kind:"checklist",cat:"pitchdeck",name:"ข้อมูลหนัง (Synopsis, Genre, Target)",done:false},
+    {id:"c16",kind:"checklist",cat:"pitchdeck",name:"Director's Statement",done:false},
+    {id:"c17",kind:"checklist",cat:"pitchdeck",name:"Mood Board / Visual Reference",done:false},
+    {id:"c18",kind:"checklist",cat:"pitchdeck",name:"Cast & Crew Info",done:false},
+    {id:"c19",kind:"checklist",cat:"pitchdeck",name:"Production Timeline",done:false},
+    {id:"c20",kind:"checklist",cat:"pitchdeck",name:"Budget Breakdown",done:false},
+    {id:"c21",kind:"checklist",cat:"pitchdeck",name:"Design / ตกแต่งเสร็จ",done:false},
+    {id:"c22",kind:"checklist",cat:"pilot",name:"Script ฉบับสมบูรณ์",done:false},
+    {id:"c23",kind:"checklist",cat:"pilot",name:"ตัดต่อเสร็จ",done:false},
+    {id:"c24",kind:"checklist",cat:"pilot",name:"Sound Mix",done:false},
+    {id:"c25",kind:"checklist",cat:"pilot",name:"Color Grading",done:false},
+    {id:"c26",kind:"checklist",cat:"pilot",name:"Subtitle ครบ",done:false},
+    {id:"c27",kind:"checklist",cat:"pilot",name:"Export Final (Master)",done:false},
+    {id:"c28",kind:"checklist",cat:"pilot",name:"Screener / Preview Version",done:false},
+    {id:"c29",kind:"checklist",cat:"inno",name:"กำหนดกิจกรรมหลัก",done:false},
+    {id:"c30",kind:"checklist",cat:"inno",name:"Sponsor Innovation Day ครบ",done:false},
+    {id:"c31",kind:"checklist",cat:"inno",name:"สถานที่จัดงาน",done:false},
+    {id:"c32",kind:"checklist",cat:"inno",name:"บัตรเชิญ / Registration",done:false},
+    {id:"c33",kind:"checklist",cat:"inno",name:"ของที่ระลึก / Merchandise",done:false},
+    {id:"c34",kind:"checklist",cat:"inno",name:"ระบบ Screening / Projector",done:false},
+    {id:"c35",kind:"checklist",cat:"inno",name:"Q&A Session เตรียมคำถาม",done:false},
+  ],
+  experts:[],
+  inno:{
+    concept:"งาน Innovation Day สำหรับนำเสนอ Pilot หนังและงานวิจัย พร้อมกิจกรรมสำหรับผู้เข้าร่วม",
+    activities:[
+      {id:"a1",name:"Pilot Screening",desc:"ฉาย Pilot ให้ผู้ทรงและแขกรับเชิญ",needs:"โปรเจคเตอร์, จอ, ระบบเสียง, เก้าอี้",status:"todo",done:false},
+      {id:"a2",name:"Q&A กับผู้ทรงคุณวุฒิ",desc:"ช่วงถาม-ตอบกับผู้ทรง",needs:"ไมค์, โต๊ะ, น้ำ, ของที่ระลึก",status:"todo",done:false},
+      {id:"a3",name:"นิทรรศการ Pitch Deck + วิจัย",desc:"จัดแสดง Pitch Deck และสรุปผลวิจัย",needs:"Roll-up Banner, Standee, Print A3",status:"todo",done:false},
+      {id:"a4",name:"กิจกรรมผู้เข้าร่วม",desc:"กิจกรรมสำหรับแขก (กำลังคิดอยู่)",needs:"TBD",status:"idea",done:false},
+    ]
+  },
+  sponsors:[
+    {id:"s1",phase:"pilot",name:"โก๋แก่",ig:"@kohkaethailand",give:"ขนม",status:"confirmed",delivs:["เกี๊ยว+ออม ลง TikTok","เกี๊ยว+ออม+แก้ม tag Story IG @kohkaethailand","รูป BTS เห็นขนม","End credits"],done:[]},
+    {id:"s2",phase:"pilot",name:"บ้านสุพัตรา",ig:"@baansupattra92",give:"",status:"confirmed",delivs:["All Crew Story IG tag @baansupattra92","Content TikTok"],done:[]},
+    {id:"s3",phase:"pilot",name:"Pang Pao Bakery",ig:"@pangpao_bakery",give:"",status:"confirmed",delivs:["Content TikTok","Story TikTok Crew"],done:[]},
+    {id:"s4",phase:"pilot",name:"Powerdaily",ig:"@powerdaily.bkk",give:"",status:"confirmed",delivs:["All Crew Story IG tag @powerdaily.bkk"],done:[]},
+    {id:"s5",phase:"pilot",name:"Sandy's",ig:"@sandy.is.chicken",give:"",status:"confirmed",delivs:["All Crew Story IG tag @sandy.is.chicken","Content TikTok","Reels 2 Content (Review+Fun)"],done:[]},
+    {id:"s6",phase:"pilot",name:"Pico House",ig:"",give:"",status:"confirmed",delivs:["Tag Story IG","End credits"],done:[]},
+    {id:"s7",phase:"pilot",name:"Pigup Mootod",ig:"",give:"ข้าวกลางวัน 50 กล่อง",status:"confirmed",delivs:["Tag Story IG","End credits","Clip"],done:[]},
+  ],
+  finance:{income:57500,pendingIncome:3500,expense:58856,balance:64,
+    debts:[{name:"แก้ม",amt:3500,note:"ออกค่านักแสดงก่อน — จ่ายครบแล้ว"},{name:"เกี๊ยว",amt:500,note:"ออกค่าวอก่อน"}],
+    pendingColl:[{name:"มี่",amt:500,round:7},{name:"กลีบบัว",amt:500,round:7},{name:"ทุกคน",amt:2500,round:8,note:"ยังไม่ได้เก็บ"}],
+    expBreakdown:[
+      {cat:"🎬 Production (น้องซัน)",amt:36400},{cat:"🚗 ค่าเดินทางรวม",amt:7232},
+      {cat:"🍱 อาหาร/น้ำ/ขนม",amt:1959},{cat:"📍 ค่าสถานที่+ไฟ",amt:4200},
+      {cat:"🎭 ค่าตัวนักแสดง",amt:9000},{cat:"📦 อื่นๆ/จิปาถะ",amt:1065},
+    ]
+  },
+  calView:{year:2026,month:2}, // 0-indexed month, so 2 = March
+};
+
+const CREW=[
+  {nick:"ติญ่า/Teeyah",name:"ปภิชญา อำไพพิสุทธิ์สกุล",phone:"0935844822",pos:"Art Crew",ig:"tee_ampai",email:"papitchaya.ampai@gmail.com",food:"ได้หมด",nofood:"ไม่กินผัก",car:false},
+  {nick:"อาร์ทตี้/Arty",name:"พีรวิชญ์ เพชรเสนา",phone:"096-859-5193",pos:"Still",ig:"arttt_ii",email:"peerapeera2546@gmail.com",food:"ผัดกระเพรา",nofood:"แพ้เห็ด",car:false},
+  {nick:"ออม/Aom",name:"มณัญชยา ยอดแก้ว",phone:"098-856-5225",pos:"Costume",ig:"aommncy",email:"yodkaewmananchaya@gmail.com",food:"ไข่เจียว",nofood:"หมู/ไก่กระเทียม",car:true,carnum:"7กณ6218",ep:true},
+  {nick:"ปอนด์เมโล/Dir",name:"มารุตพงศ์ หนิดภักดี",phone:"0952390688",pos:"Director",ig:"Pmmelo__",email:"marutpong.nidpakdee@g.swu.ac.th",food:"หม่าล่า",nofood:"หม่าล่าไขมันเยอะ",car:false},
+  {nick:"ไก่จ๊อ/Kaijor",name:"กิตติคุณ อาศนะ",phone:"0657593937",pos:"Art Director",ig:"kaiijorrr__",email:"opalofmediator@gmail.com",food:"ก๋วยเตี๋ยวต้มยำ",nofood:"แพ้แมลง",car:false},
+  {nick:"แก้ม/Gam",name:"พัทธ์ชรัญญา อยู่สูงธีระดิลก",phone:"0948945541",pos:"Casting/AD2",ig:"gampatcharanya",email:"patcharanya2004@gmail.com",food:"ไข่เจียว",nofood:"-",car:true,carnum:"ฆว9996",ep:true},
+  {nick:"กลีบบัว/GB",name:"กัญญารัตน์ เพ็ชร์แสงศรี",phone:"0808100225",pos:"Location/PA",ig:"kanyacrib_",email:"kanyarat.petsangsri@gmail.com",food:"ญี่ปุ่น/ไทย",nofood:"ผัก",car:true,ep:true},
+  {nick:"มี่/Mii",name:"ทักษ์ดนัย อยู่ศรีเจริญ",phone:"0817537377",pos:"Script/Dir",ig:"mii_mel_mei",email:"thakdanai.mii@g.swu.ac.th",food:"เนื้อ",nofood:"ไม่กินปลา",car:false,ep:true},
+  {nick:"ซัน/Sun",name:"จารุกิตติ์ ล้ำเลิศ",phone:"0924753970",pos:"Co-Producer",ig:"_sunxxv",email:"Jarukitt0625@gmail.com",food:"ผัดกะเพรา",nofood:"-",car:false},
+  {nick:"จ๋าย/Jaii",name:"ญาณิศา บุญฤทธิ์",phone:"0940607137",pos:"Slate/Report",ig:"lotsofbm",email:"nowisfullsunpg@gmail.com",food:"บะหมี่มะเขือเทศ",nofood:"แซลม่อน พริกไทย",car:false},
+  {nick:"ลูกแก้ว/LK",name:"ลูกแก้ว ปิยะพงศ์สิริ",phone:"0953645242",pos:"Producer",ig:"lookkaevvs",email:"lookkaewpiyapongsiri@gmail.com",food:"แซลมอน ซูชิ",nofood:"-",car:false,ep:true},
+  {nick:"เรน/Rain",name:"รณกร เลาหโรจนวงศา",phone:"0629693541",pos:"Art Crew",ig:"rain_.rn",email:"rain.ronnakorn@gmail.com",food:"ไม่เผ็ด",nofood:"เผ็ด กุ้ง",car:false},
+  {nick:"ตี้/Tee",name:"ปภิชญา อำไพพิสุทธิ์สกุล (2)",phone:"0935844822",pos:"Co-Producer",ig:"tee_ampai",email:"papitchaya.ampai@gmail.com",food:"ไม่กินกะเพรา",nofood:"ผัก",car:false},
+  {nick:"ตีตี้/Tety",name:"จีรวัฒน์ เจริญจรรยากุล",phone:"0641915592",pos:"Art Crew",ig:"tetyjrw",email:"Jirawat53800@gmail.com",food:"กินได้หมด",nofood:"ทุเรียน",car:false},
+  {nick:"ณัชชี่/Nutchie",name:"ภัทรตมน ศรีจำปา",phone:"0925397443",pos:"Makeup",ig:"nassynuttiiii",email:"phattamonnut@gmail.com",food:"ข้าวผัดกุ้ง",nofood:"-",car:false},
+  {nick:"ขิง/Khing",name:"ชินพันธ์ อินทรประสิทธิ์",phone:"0956397742",pos:"Art Crew",ig:"ci.khing",email:"llshinll2626@gmail.com",food:"พาสต้า",nofood:"ถั่วงอก",car:false},
+  {nick:"น้อยหน่า/Noina",name:"สโรชา เอกณรงค์",phone:"0920516168",pos:"Costume",ig:"sarosaro_cha",email:"sarochaeaknarong@gmail.com",food:"แซลมอนดิบ",nofood:"เนื้อวัว",car:false},
+  {nick:"อีฟ/Eve",name:"กัญจน์ญาดา อุชชิน",phone:"0920812884",pos:"Props",ig:"evevieeve",email:"kanyada.eve2@gmail.com",food:"เฟรนชฟราย",nofood:"-",car:false},
+  {nick:"ปั้น/Pun",name:"ชนาธิป ธนิกสกุล",phone:"0866977998",pos:"Slate/Report",ig:"kpn_ct",email:"Khaopunsk141@gmail.com",food:"กินได้หมด",nofood:"ไม่กินผัก",car:false},
+  {nick:"ใบหม่อน/Baimon",name:"ธนภรณ์ จันเกิน",phone:"0918415735",pos:"Costume",ig:"quiestbormor",email:"tnpmn3@gmail.com",food:"ไทย/ญป/เกาหลี",nofood:"ยำ ส้มตำ",car:false},
+  {nick:"ปอนด์(MU)/Pond",name:"ปทิตตา ชนยุทธ",phone:"0642654718",pos:"Makeup",ig:"Patist7a",email:"Patitachonyout@gmail.com",food:"ไก่ย่าง",nofood:"กระเทียม",car:false},
+  {nick:"เชา/Charls",name:"วิพุธพงศ์ บึงสว่าง",phone:"0854841556",pos:"นักแสดง",ig:"cc.harlswhp",email:"chaichai2080@gmail.com",food:"ข้าวไข่ดาว",nofood:"เผ็ด ทะเล",car:true,carnum:"2ขด3324"},
+  {nick:"ปัน/Punn",name:"ปัณณ์ เปลี่ยนวิถี",phone:"0970761754",pos:"นักแสดง",ig:"punnpli",email:"punnplianvitee2546@gmail.com",food:"บะหมี่เกี๊ยว",nofood:"-",car:false},
+  {nick:"กาย/Guy",name:"ทัศน์พล ธำรงชลพิสิฐ",phone:"096-716-5800",pos:"นักแสดง",ig:"hn6guy",email:"taspolwork@gmail.com",food:"-",nofood:"ไม่กินเผ็ด",car:false},
+  {nick:"แพลนเน็ต/Planet",name:"ชนันสิริ มะลิวรรณ",phone:"0946544199",pos:"นักแสดง",ig:"the0nlyplanet",email:"chanansiri.maliwan@gmail.com",food:"ไข่เจียว",nofood:"ไม่กินเผ็ด",car:false},
+  {nick:"น้ำไนล์/Namnile",name:"วรัชศภรณ์ เต็มพร้อม",phone:"0943626415",pos:"นักแสดง",ig:"namnille",email:"namwarachsapron@gmail.com",food:"พิซซ่า",nofood:"-",car:false},
+  {nick:"โอ๊ค/Oak",name:"เตชิต เลิศอนันต์",phone:"0946815956",pos:"นักแสดง",ig:"oaknotoat",email:"taychit34@gmail.com",food:"-",nofood:"ของดอง",car:false},
+  {nick:"อิง/Eng",name:"ปาณัสม์ โลหนันทน์",phone:"0980136455",pos:"BTS/Driver",ig:"en.stnp",email:"eng.panus@gmail.com",food:"กะเพราหมูสับ",nofood:"-",car:true,carnum:"1ขบ212"},
+  {nick:"บลูม/Bloom",name:"ชวัลญา เหล่ามานะเจริญ",phone:"0959201192",pos:"Gaffer",ig:"bloomcwy",email:"xebmbloomcwy@gmail.com",food:"กินได้หมด",nofood:"-",car:true,carnum:"1ขผ4298"},
+  {nick:"ดารัน/Darun",name:"ดรัลพร ลิขิตคีรีรัตน์",phone:"0903994452",pos:"AC1",ig:"87per",email:"darunbhorn@gmail.com",food:"-",nofood:"ไม่กินเผ็ด",car:true,carnum:"3ขอ748"},
+  {nick:"โชกุน/Chokun",name:"วรเศรษฐ์ สุทิน",phone:"0836929514",pos:"Boom Opt",ig:"cho_stiil",email:"worrasetsuthin@gmail.com",food:"ซูชิโร่",nofood:"-",car:true,carnum:"3ขจ8499"},
+  {nick:"เปรม/Prem",name:"ณาธาร เอียดเกลี้ยง",phone:"0958422751",pos:"AC3",ig:"m.u.y.o.n.g",email:"natarn1991@gmail.com",food:"ผัดซีอิ้ว",nofood:"-",car:false},
+  {nick:"ข้าวปั้น/Kawpan",name:"สิรภพ หาญวานิช",phone:"0954819681",pos:"Extra",ig:"kkawpann",email:"sirapop.hanvanich@gmail.com",food:"กินได้",nofood:"-",car:false},
+  {nick:"โต๋/Tor",name:"ณภัทร ประพันธ์เทวา",phone:"0627283719",pos:"Special Effect",ig:"Totoro_frenzy",email:"PrapanFX@gmail.com",food:"กะเพราหมูกรอบ",nofood:"กุ้ง ปู",car:false},
+  {nick:"เฟรชชี่/Freshy",name:"นนทพัทธ์ เจริญฤทธิ์",phone:"0961680694",pos:"Sound",ig:"Freshyyyyy.z",email:"Sxtyheaded@gmail.com",food:"กินได้",nofood:"-",car:false},
+  {nick:"พร้อม/Promt",name:"กัมปนาท หิรัญยะศาสตร์",phone:"0972800265",pos:"Art Crew",ig:"__promt__",email:"dpromt4749@gmail.com",food:"ไข่เจียว",nofood:"-",car:false},
+  {nick:"ปรุง/Prung",name:"ฐานัตถ์ ยารสเอก",phone:"0942561619",pos:"AD1 / ผู้ช่วยผู้กำกับ",ig:"",email:"",food:"",nofood:"",car:true,carnum:"Nissan March 9กด8109"},
+  {nick:"คุน/Khun",name:"ภูริช ชักชวน",phone:"0982294119",pos:"Extra",ig:"_khunnyyy",email:"Purit.koon12@gmail.com",food:"",nofood:"ไม่แพ้",car:true,carnum:"5กก9590"},
+  {nick:"บัดดี้/Buddy",name:"ณัฐปคัลภ์ สอนดี",phone:"0818582470",pos:"Art Crew",ig:"yourstupidbuddy",email:"buddy291147@gmail.com",food:"-",nofood:"-",car:false},
+  {nick:"วิน/Win",name:"ณัฐวัฒน์ สุขแก้ว",phone:"0986715863",pos:"Extra",ig:"im_ntxsk",email:"poohnatthawat@gmail.com",food:"หมูกรอบ",nofood:"เนื้อวัว",car:false},
+  {nick:"พริว/Peal",name:"สรณ์ชนก ชำนาญจักร์",phone:"0982866880",pos:"DIT",ig:"yo.pe41",email:"pppeal126@gmail.com",food:"มาม่าผัด",nofood:"-",car:false},
+  {nick:"เอแคลร์/Eclair",name:"ชวิศา สังข์สุวรรณ",phone:"0991603240",pos:"Makeup",ig:"qtcl4ir",email:"Chawisa240@gmail.com",food:"ผัดซีอิ๊ว",nofood:"-",car:false},
+  {nick:"ดรณ์/Dawn",name:"ดรณ์ มกรานนท์",phone:"0644154619",pos:"Extra",ig:"efilyppahnwad",email:"dawnmakaranond@gmail.com",food:"ข้าวผัดเบคอน",nofood:"ถั่วปากอ้า",car:false},
+  {nick:"เอเธนส์/Athens",name:"กฤษประชา ชูบัว",phone:"065-503-9987",pos:"Extra",ig:"axxensz",email:"athens.kritpracha@gmail.com",food:"ข้าวมันไก่",nofood:"-",car:false},
+  {nick:"อิง(Ing)/Best Boy",name:"ศฐาวัชร์ เผ่าวิบูล",phone:"0944951554",pos:"Best Boy",ig:"-",email:"sathawach.phowwiboon@gmail.com",food:"-",nofood:"ผัก ผลไม้",car:false},
+];
+
+// Resources stored in D.resources (editable)
+const DEFAULT_RESOURCES=[
+  // ─ Presentation (กลุ่ม) ─
+  {id:"r01",grp:"🎨 Presentation — กลุ่มเรา",name:"Pitching",url:"https://www.canva.com/design/DAG2zuN4TAw/m8c6guVmuv5sPeIhosLjsQ/edit",ic:"🎨",status:"active"},
+  {id:"r02",grp:"🎨 Presentation — กลุ่มเรา",name:"Presentation ครั้งที่ 1",url:"https://www.canva.com/design/DAG5BZD1zzI/p0ISq4okj3ZaPM_L_CRLyw/edit",ic:"🎨",status:"archive"},
+  {id:"r03",grp:"🎨 Presentation — กลุ่มเรา",name:"Presentation ครั้งที่ 2",url:"https://www.canva.com/design/DAG-QtMS0w4/vkj39qquPXV-amKlof7TMQ/edit",ic:"🎨",status:"archive"},
+  {id:"r04",grp:"🎨 Presentation — กลุ่มเรา",name:"Presentation ครั้งที่ 3",url:"https://www.canva.com/design/DAG68uNB7QE/yagGBWCeHlfEm86U02WKXA/edit",ic:"🎨",status:"archive"},
+  {id:"r05",grp:"🎨 Presentation — กลุ่มเรา",name:"Presentation ครั้งที่ 4",url:"https://www.canva.com/design/DAG_gRQq21M/sWQzvryGfzjG1lY7uioPBA/edit",ic:"🎨",status:"archive"},
+  {id:"r06",grp:"🎨 Presentation — กลุ่มเรา",name:"Presentation ครั้งที่ 5 (A)",url:"https://www.canva.com/design/DAHD7PNBBr0/8Km-8eZrQmcmZPIIG_AZDw/edit",ic:"🎨",status:"archive"},
+  {id:"r06b",grp:"🎨 Presentation — กลุ่มเรา",name:"Presentation ครั้งที่ 5 (B)",url:"https://www.canva.com/design/DAHD6A4vkuw/QtocMCEutmTVagmQJ0URoQ/edit",ic:"🎨",status:"archive"},
+  {id:"r07",grp:"🎨 Presentation — กลุ่มเรา",name:"🔥 Presentation ครั้งที่ 6 (กำลังจะถึง!)",url:"",ic:"🎨",status:"current"},
+  {id:"r08",grp:"🎨 Presentation — กลุ่มเรา",name:"Presentation ครั้งสุดท้าย",url:"",ic:"🎨",status:"upcoming"},
+  // ─ Pitch Deck + อื่นๆ ─
+  {id:"r09",grp:"🎨 Pitch Deck & Design",name:"Pitch Deck",url:"https://www.canva.com/design/DAHEQ_PZrCo/fSClggGdXrf6HPgkz7VE-w/edit",ic:"🎨",status:"active"},
+  {id:"r10",grp:"🎨 Pitch Deck & Design",name:"Concept",url:"https://www.canva.com/design/DAHD6JJ2UZI/ZGlacHKJd64gjfSXyV0lsA/edit",ic:"🎨",status:"active"},
+  {id:"r11",grp:"🎨 Pitch Deck & Design",name:"Director Board",url:"https://www.canva.com/design/DAHBAJjwCZo/z2PN71yxo9MJTZOoyXen9A/edit",ic:"🎨",status:"active"},
+  {id:"r12",grp:"🎨 Pitch Deck & Design",name:"Art",url:"https://www.canva.com/design/DAHDv06jrDg/C02ukoEJ-zMZSPx_0SNd1g/edit",ic:"🎨",status:"active"},
+  // ─ Slide เพื่อน (reference) ─
+  {id:"r13",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 1",url:"https://www.canva.com/design/DAHCO-GWnNo/JC9Y1Zub7O7jfJ1J44q6IA/edit",ic:"📎",status:"ref"},
+  {id:"r14",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 2",url:"https://www.canva.com/design/DAHCPUgO7nk/Z-URuPVR4sbcwUGfDlTVxQ/edit",ic:"📎",status:"ref"},
+  {id:"r15",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 3",url:"https://www.canva.com/design/DAHCI1QDBNE/loE7l4IhCBN3dQq7gWl2uw/edit",ic:"📎",status:"ref"},
+  {id:"r16",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 4",url:"https://www.canva.com/design/DAHCCOKKbp8/Ca_O_1HB6QfIUJAFUbzDfQ/edit",ic:"📎",status:"ref"},
+  {id:"r17",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 5",url:"https://www.canva.com/design/DAHCJWUMIjc/DUQjvonzD_lHr3JSvSDJmw/edit",ic:"📎",status:"ref"},
+  {id:"r18",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 6",url:"https://www.canva.com/design/DAHCQMp1lgI/77y9Rlq50UEjq-JhECTKkA/edit",ic:"📎",status:"ref"},
+  {id:"r19",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 7",url:"https://www.canva.com/design/DAHCJRjJ3SQ/W6a3bGlnEIfmIVcUTkyP8w/edit",ic:"📎",status:"ref"},
+  {id:"r20",grp:"👥 Slide เพื่อน (Reference)",name:"Slide เพื่อน 8",url:"https://www.canva.com/design/DAHCJf4jw24/oz7Fq3lxi7uEgJ2oz0Rxgw/edit",ic:"📎",status:"ref"},
+  // ─ Docs ─
+  {id:"r21",grp:"📝 Google Docs — วิจัย",name:"วิจัย Doc 1 (หลัก)",url:"https://docs.google.com/document/d/1orR_sAVi3OCjb0Ra6loASiSdm4WONJEI/edit",ic:"📝",status:"active"},
+  {id:"r22",grp:"📝 Google Docs — วิจัย",name:"วิจัย Doc 2",url:"https://docs.google.com/document/d/1FxBGL4I89VEA_hX_VVHnjaSTEDG6Zo0t4YLPSEoFaiE/edit",ic:"📝",status:"active"},
+  {id:"r23",grp:"📝 Google Docs — วิจัย",name:"วิจัย Doc 3",url:"https://docs.google.com/document/d/1-_Fb3j9NOVAjuHPSHt-5pbFajyKjAuY9CKzfWspYc8Y/edit",ic:"📝",status:"active"},
+  {id:"r24",grp:"📝 Google Docs — วิจัย",name:"Plot นักข่าว",url:"https://docs.google.com/document/d/1ISI7rRrfl_FaSSiI4Fb0nBO3O0WuvBtyyus8x5M0L7I/edit",ic:"📄",status:"active"},
+  {id:"r25",grp:"📝 Google Docs — วิจัย",name:"Doc 5",url:"https://docs.google.com/document/d/1SESbhnoEN86Eyyxp2ocrNTQO9GQiglT9Xuu41DJak_c/edit",ic:"📄",status:"active"},
+  {id:"r26",grp:"📝 Google Docs — วิจัย",name:"Location",url:"https://docs.google.com/document/d/12fUu2i3DKjlE2dg0ONrar6hv63QeT-ApdbrJhLVAURE/edit",ic:"📍",status:"active"},
+  {id:"r27",grp:"📝 Google Docs — วิจัย",name:"Cast / Character",url:"https://docs.google.com/document/d/1-OTCYdilfrchHqkTGVpu5c_j4i2I93xJhRG9_inra-U/edit",ic:"🎭",status:"active"},
+  {id:"r28",grp:"📝 Google Docs — วิจัย",name:"Production Plan (Sheet)",url:"https://docs.google.com/spreadsheets/d/1g2TrggwLuzeS1Kddc6vpfE6JccdPP-uJW5d3xW-k9KM/edit",ic:"📊",status:"active"},
+  // ─ Drive ─
+  {id:"r29",grp:"📁 Google Drive",name:"Script",url:"https://drive.google.com/drive/folders/1NEGwDxyeC7AFbVJpjTO6BsnWM-j5kuFT",ic:"📁",status:"active"},
+  {id:"r30",grp:"📁 Google Drive",name:"Behind the Scenes Q1",url:"https://drive.google.com/drive/folders/1AsmZkZV3MV1t6C-NbwYDHIjlYuEmFTNC",ic:"📁",status:"active"},
+  {id:"r31",grp:"📁 Google Drive",name:"Behind the Scenes Q2",url:"https://drive.google.com/drive/folders/1yrtlHom3prN3qq6flLi7mhGkVWZDSETd",ic:"📁",status:"active"},
+  {id:"r32",grp:"📁 Google Drive",name:"Breakdown + Call Sheets",url:"https://drive.google.com/drive/folders/1xZvFm_LO5wt1BaGy_NIDwmEwpzqcsWjo",ic:"📁",status:"active"},
+  {id:"r33",grp:"📁 Google Drive",name:"ประวัติ",url:"https://drive.google.com/drive/folders/1jmUV1RwlDMCm-jY9FVPq5DfBB6spL67B",ic:"📁",status:"active"},
+  {id:"r34",grp:"📁 Google Drive",name:"Slide ครั้งที่ 1",url:"https://drive.google.com/drive/folders/1ZW4RddALH12JyRo-qcKcNpnz_eLd1g6l",ic:"📁",status:"archive"},
+  {id:"r35",grp:"📁 Google Drive",name:"Slide ครั้งที่ 2",url:"https://drive.google.com/drive/folders/1eBTT93raeacFxffBkVjilqWMxIVPuvpI",ic:"📁",status:"archive"},
+  {id:"r36",grp:"📁 Google Drive",name:"Slide ครั้งที่ 3",url:"https://drive.google.com/drive/folders/1J3lv1BzliWzKiHuTCc6QyvC-qBSpFpr6",ic:"📁",status:"archive"},
+  {id:"r37",grp:"📁 Google Drive",name:"Slide ครั้งที่ 4",url:"https://drive.google.com/drive/folders/1nVK4EDrq8vuyJYqG9JaQd3XqXU9kFwDk",ic:"📁",status:"archive"},
+  {id:"r38",grp:"📁 Google Drive",name:"เนื้อหาที่เคยเรียน",url:"https://drive.google.com/drive/folders/1hCAGsgIELs1lcoYeqJl6kD_nXgKWSYTc",ic:"📁",status:"active"},
+];
+
+// ═══════════════════════════════════════════
+// STATE
+// ═══════════════════════════════════════════
+let D={tasks:[],experts:[],inno:{},sponsors:[],finance:{},calView:{year:2026,month:2}};
+let cv="dash", crewQ="", crewDept="";
+
+function load(){
+  try{const r=localStorage.getItem("th-hub-v1");
+    if(r){const p=JSON.parse(r);D=p;}
+    else{D=JSON.parse(JSON.stringify(INIT));}
+  }catch(e){D=JSON.parse(JSON.stringify(INIT));}
+}
+function save(){localStorage.setItem("th-hub-v1",JSON.stringify(D));}
+
+// ═══════════════════════════════════════════
+// UTILS
+// ═══════════════════════════════════════════
+function mChip(id){
+  const m=MB[id];if(!m)return"";
+  return`<span style="display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:20px;font-size:10px;font-weight:700;background:${m.bg};color:${m.c};border:1px solid ${m.c}30">${m.e} ${m.name}</span>`;
+}
+function stPill(s){
+  const M={confirmed:"✅ Confirmed",contact:"📞 ติดต่ออยู่",wait:"⏳ รอตอบ",idea:"💡 Idea",no:"❌ ไม่ได้",todo:"📋 ยังไม่ทำ",wip:"🔄 กำลังทำ",done:"✅ เสร็จ"};
+  const C={confirmed:"sp-conf",contact:"sp-contact",wait:"sp-wait",idea:"sp-idea",no:"sp-no",todo:"sp-todo",wip:"sp-wip",done:"sp-done"};
+  return`<span class="sp ${C[s]||"sp-todo"}">${M[s]||s}</span>`;
+}
+function taskItem(t,hideWho){
+  const dl=t.dl||t.date||"";
+  const od=t.kind==="individual"&&!t.done&&isOD(dl);
+  const td=t.kind==="individual"&&!t.done&&isTD(dl);
+  const who=(t.who||[]).map(w=>mChip(w)).join(" ");
+  return`<div class="ti${t.done?" done":""}">
+    <button class="ck${t.done?" on":""}${od?" od":""}" onclick="tog('${t.id}')">${t.done?"✓":""}</button>
+    <div style="flex:1;min-width:0">
+      <div class="tt">${esc(t.name)}</div>
+      ${dl&&t.kind==="individual"?`<div class="tdl${od?" od":td?" td":""}">${od?"⚠️ ":td?"📅 ":""}${fD(dl)}${!hideWho&&who?" &nbsp;"+who:""}</div>`:""}
+      ${who&&t.kind!=="individual"&&!hideWho?`<div style="margin-top:2px">${who}</div>`:""}
+    </div>
+    <div class="tac">
+      <button class="ib" onclick="openEditTask('${t.id}')">✏️</button>
+      <button class="ib" onclick="delTask('${t.id}')">🗑️</button>
+    </div>
+  </div>`;
+}
+function stats(){
+  const t=D.tasks,total=t.length,done=t.filter(x=>x.done).length;
+  const od=t.filter(x=>x.kind==="individual"&&!x.done&&x.dl&&isOD(x.dl));
+  return{total,done,pct:total>0?Math.round(done/total*100):0,od};
+}
+
+// ═══════════════════════════════════════════
+// PANEL ROUTER
+// ═══════════════════════════════════════════
+const PT={dash:"🏠 Dashboard",cal:"📅 ปฏิทิน",timeline:"⏱️ Timeline",members:"👥 สมาชิก",
+  checklist:"✅ Checklist",inno:"🎪 Innovation Day",experts:"🎓 ผู้ทรงคุณวุฒิ",
+  sponsors:"🤝 Sponsors",crew:"🎬 Crew Directory",finance:"💰 การเงิน",
+  resources:"📁 Resources",research:"🔬 Research",notify:"🔔 แจ้งเตือน",checkin:"🟢 Check-in สถานะ"};
+
+function sp(id){
+  cv=id;
+  document.querySelectorAll(".panel").forEach(el=>el.classList.toggle("on",el.id==="p-"+id));
+  document.querySelectorAll(".si").forEach(el=>el.classList.toggle("on",el.dataset.p===id));
+  document.querySelectorAll(".mn-item").forEach(el=>el.classList.toggle("on",el.dataset.p===id));
+  document.getElementById("tb-t").textContent=PT[id]||id;
+  // Scroll top on mobile
+  document.querySelector(".content")?.scrollTo(0,0);
+  render();
+}
+function render(){
+  const s=stats();
+  document.getElementById("gpf").style.width=s.pct+"%";
+  document.getElementById("gpct").textContent=s.pct+"%";
+  if(document.getElementById("mob-gpf")){document.getElementById("mob-gpf").style.width=s.pct+"%";}
+  if(document.getElementById("mob-gpct")){document.getElementById("mob-gpct").textContent=s.pct+"%";}
+  if(document.getElementById("mob-sub")){document.getElementById("mob-sub").textContent=`${s.done}/${s.total} · เหลือ ${daysLeft(INNO)} วัน`;}
+  const now=new Date();
+  document.getElementById("sb-date").textContent=`${now.getDate()} ${TM[now.getMonth()]} ${now.getFullYear()+543}`;
+  document.getElementById("tb-s").textContent=`${s.done}/${s.total} · เหลือ ${daysLeft(INNO)} วัน`;
+  const ob=document.getElementById("od-b");
+  if(s.od.length){ob.style.display="";ob.textContent=s.od.length;}else ob.style.display="none";
+  if(cv==="dash")rDash();else if(cv==="cal")rCal();else if(cv==="timeline")rTl();
+  else if(cv==="members")rMb();else if(cv==="checklist")rCl();else if(cv==="inno")rInno();
+  else if(cv==="experts")rExp();else if(cv==="sponsors")rSp();else if(cv==="crew")rCrew();
+  else if(cv==="finance")rFin();else if(cv==="resources")rRes();else if(cv==="research")rRs();
+  else if(cv==="checkin")rCheckin();
+  else if(cv==="notify")rNtf();
+}
+
+// ═══════════════════════════════════════════
+// DASHBOARD
+// ═══════════════════════════════════════════
+function rDash(){
+  const s=stats();
+  const dl=daysLeft(INNO),dlf=daysLeft(FINAL);
+  const urg=dl<=7?"🚨 เหลือน้อยมาก เร่งด่วนมาก!":dl<=14?"⚡ ไม่นานแล้ว ต้องเร่ง!":dl<=21?"🔥 เริ่มเร่งได้แล้ว":"⏰ วางแผนให้ดี";
+  const uc=dl<=7?"#B53020":dl<=14?"#8A6412":"#1E5C2A";
+  const cats=[
+    {n:"🔬 วิจัย",c:"#1E5C2A",tasks:D.tasks.filter(t=>t.kind==="checklist"&&t.cat==="research")},
+    {n:"📊 Pitch Deck",c:"#1A5098",tasks:D.tasks.filter(t=>t.kind==="checklist"&&t.cat==="pitchdeck")},
+    {n:"🎬 Pilot",c:"#8A6412",tasks:D.tasks.filter(t=>t.kind==="checklist"&&t.cat==="pilot")},
+    {n:"🎪 Inno Day",c:"#5C2E7A",tasks:D.tasks.filter(t=>t.kind==="checklist"&&t.cat==="inno")},
+  ];
+  const od=s.od.slice(0,5).map(t=>{
+    const ow=(t.who||[]).map(w=>MB[w]?.name||w).join(",");
+    return`<div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--bd)">
+      <span style="font-size:12px;color:var(--red)">⚠️</span>
+      <span style="flex:1;font-size:13px">${esc(t.name)}</span>
+      ${ow?`<span style="font-size:10px;font-family:'SF Mono','Courier New',monospace;color:var(--tx3)">${ow}</span>`:""}
+      <span style="font-size:10px;color:var(--red);font-family:'SF Mono','Courier New',monospace">${fD(t.dl)}</span>
+    </div>`;
+  }).join("")||`<div style="padding:10px;text-align:center;color:var(--tx3);font-size:13px">🎉 ไม่มีงานเกินกำหนด</div>`;
+
+  document.getElementById("p-dash").innerHTML=`
+  <div class="hero">
+    <div style="font-size:10px;font-weight:700;opacity:.55;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">⏳ นับถอยหลัง Innovation Day</div>
+    <div class="hero-days">${dl}</div>
+    <div class="hero-sub">วัน · 2–3 พ.ค. 2569 &nbsp;|&nbsp; ปัจฉิม Cinema อีก ${dlf} วัน (6 พ.ค.)</div>
+    <div class="hero-urg" style="background:${uc}25;color:${uc};border:1px solid ${uc}40">${urg}</div>
+  </div>
+  <div class="dcg">
+    <div class="dc g"><div class="dn">${s.pct}%</div><div class="dl">ความคืบหน้า</div></div>
+    <div class="dc r"><div class="dn">${s.od.length}</div><div class="dl">เกินกำหนด</div></div>
+    <div class="dc d"><div class="dn">${s.done}/${s.total}</div><div class="dl">งานเสร็จ</div></div>
+    <div class="dc b"><div class="dn">${D.experts.filter(e=>e.status==="confirmed").length}/${D.experts.length||"?"}</div><div class="dl">ผู้ทรง Confirmed</div></div>
+  </div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
+    <div class="card">
+      <div class="ch"><h2>📊 Progress แต่ละหมวด</h2></div>
+      <div style="padding:12px">
+        ${cats.map(c=>{const p=c.tasks.length>0?Math.round(c.tasks.filter(t=>t.done).length/c.tasks.length*100):0;
+          return`<div class="pr"><div class="pl"><span style="font-weight:600;color:${c.c}">${c.n}</span><span style="font-weight:700;color:${c.c};font-family:'SF Mono','Courier New',monospace">${p}%</span></div><div class="pb"><div class="pf" style="width:${p}%;background:${c.c}"></div></div></div>`;
+        }).join("")}
+      </div>
+    </div>
+    <div class="card">
+      <div class="ch"><h2>⚠️ งานเกินกำหนด</h2><span style="font-size:11px;color:var(--red)">${s.od.length} รายการ</span></div>
+      <div style="padding:0 12px">${od}</div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>👥 ความคืบหน้ารายบุคคล</h2></div>
+    <div style="padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px">
+      ${Object.entries(MB).map(([id,m])=>{
+        const mine=D.tasks.filter(t=>t.kind==="individual"&&(t.who||[]).includes(id));
+        const dn=mine.filter(t=>t.done).length;
+        const od2=mine.filter(t=>!t.done&&t.dl&&isOD(t.dl)).length;
+        const p=mine.length>0?Math.round(dn/mine.length*100):0;
+        return`<div style="background:${m.bg};border:1.5px solid ${m.c}30;border-radius:8px;padding:10px 11px">
+          <div style="font-size:13px;font-weight:700;color:${m.c}">${m.e} ${m.name}</div>
+          <div style="font-size:11px;color:var(--tx3);margin-top:1px">${dn}/${mine.length} งาน</div>
+          ${od2>0?`<div style="font-size:10px;color:var(--red)">⚠️ ${od2} เกินกำหนด</div>`:""}
+          <div style="height:4px;background:rgba(0,0,0,0.1);border-radius:2px;margin-top:6px;overflow:hidden"><div style="width:${p}%;height:100%;background:${m.c};border-radius:2px"></div></div>
+        </div>`;
+      }).join("")}
+    </div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>🏁 Milestones สำคัญ</h2></div>
+    <div>${[
+      {d:"2026-03-24",l:"🎤 Present",e:"📋"},{d:"2026-04-01",l:"Final ผู้ทรง",e:"🎓"},
+      {d:"2026-04-05",l:"Pitch Deck + Pilot เสร็จ",e:"🎬"},{d:"2026-04-08",l:"แจ้งจบ",e:"📌"},
+      {d:"2026-04-19",l:"วิจัย + Presentation เสร็จ",e:"✅"},{d:"2026-04-21",l:"🏆 ALL FINAL — พรีเซ้นท์ + ส่งวิจัยทุกอย่าง",e:"🏆"},
+      {d:"2026-05-01",l:"จัดของ 4 ทุ่ม",e:"📦"},{d:"2026-05-02",l:"Innovation Day",e:"🎪"},
+      {d:"2026-05-06",l:"ปัจฉิม Cinema",e:"🎓"},
+    ].map(m=>{
+      const dy=daysLeft(m.d);const past=dy<0;
+      return`<div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--bd)">
+        <span style="font-size:18px">${m.e}</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:13px">${m.l}</div><div style="font-size:11px;color:var(--tx3)">${fD(m.d)}</div></div>
+        <span class="tg ${past?"tg-done":dy===0?"tg-today":dy<=7?"tg-od":dy<=14?"tg-warn":"tg-dl"}">${past?"ผ่านไปแล้ว":dy===0?"วันนี้!":dy+" วัน"}</span>
+      </div>`;
+    }).join("")}</div>
+  </div>`;
+}
+
+// ═══════════════════════════════════════════
+// CALENDAR
+// ═══════════════════════════════════════════
+function rCal(){
+  const {year,month}=D.calView;
+  const firstDay=new Date(year,month,1).getDay();
+  const lastDate=new Date(year,month+1,0).getDate();
+  // Build event map
+  const em={};
+  D.tasks.forEach(t=>{
+    const d=t.date||t.dl;
+    if(d){if(!em[d])em[d]=[];em[d].push(t);}
+  });
+  Object.entries(HOL).forEach(([d,n])=>{if(!em[d])em[d]=[];});
+
+  const navHtml=`<div class="cal-nav">
+    <button onclick="calPrev()">◀ ก่อนหน้า</button>
+    <span style="font-weight:700;font-size:14px">${TH_MON[month]} ${year+543}</span>
+    <button onclick="calNext()">ถัดไป ▶</button>
+  </div>`;
+  const hdrs=TDW.map(d=>`<div class="cal-dn">${d}</div>`).join("");
+  let cells="";
+  for(let i=0;i<firstDay;i++)cells+=`<div class="cal-cell cempty"></div>`;
+  for(let d=1;d<=lastDate;d++){
+    const ds=`${year}-${String(month+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+    const evs=em[ds]||[];
+    const hol=HOL[ds];
+    const isToday=ds===todayStr;
+    const isPast=pD(ds)<TODAY&&!isToday;
+    const hasOd=evs.some(e=>e.kind==="individual"&&!e.done&&isOD(e.dl||""));
+    let cls="cal-cell";
+    if(isToday)cls+=" ctoday";
+    else if(hol)cls+=" chol";
+    else if(hasOd)cls+=" cod";
+    else if(evs.length>0&&!isPast)cls+=" chas";
+    if(isPast&&!isToday)cls+=" cpast";
+    // Member color dots for deadlines
+    const memberDots=evs.filter(e=>e.kind==="individual"&&(e.who||[]).length>0).flatMap(e=>e.who||[]).filter((w,i,a)=>a.indexOf(w)===i).map(w=>`<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${MB[w]?.c||'#888'};margin-right:1px"></span>`).join("");
+    // Event pills (max 2)
+    const evPills=[
+      hol?`<div class="cal-ev" style="background:#FEE2E2;color:#991B1B">${hol}</div>`:"",
+      ...evs.slice(0,2).map(e=>{
+        const col=e.done?"var(--gnl)":isOD(e.dl||e.date||"")?"var(--redl)":"var(--accl)";
+        const tcol=e.done?"var(--gn)":isOD(e.dl||e.date||"")?"var(--red)":"var(--acc)";
+        return`<div class="cal-ev" style="background:${col};color:${tcol}">${esc((e.name||"").slice(0,12))}</div>`;
+      })
+    ].filter(Boolean).slice(0,3);
+    cells+=`<div class="${cls}" onclick="openCalDay('${ds}')">
+      <div class="cal-num">${d}${memberDots?` <span>${memberDots}</span>`:""}</div>
+      ${evPills.join("")}
+      ${(evs.length+(hol?1:0))>3?`<div style="font-size:8px;color:var(--tx3)">+${(evs.length+(hol?1:0))-3} อื่นๆ</div>`:""}
+    </div>`;
+  }
+  // Holiday legend
+  const holsThisMonth=Object.entries(HOL).filter(([d])=>d.startsWith(`${year}-${String(month+1).padStart(2,"0")}`));
+  const holLegend=holsThisMonth.length?`<div class="card" style="margin-top:10px"><div class="ch"><h2>🗓️ วันหยุดราชการเดือนนี้</h2></div><div style="padding:8px 14px">${holsThisMonth.map(([d,n])=>`<div style="display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--bd)"><span class="tg tg-hol">${n}</span><span style="font-size:12px;color:var(--tx2)">${fD(d)}</span></div>`).join("")}</div></div>`:"";
+
+  document.getElementById("p-cal").innerHTML=`
+  <div class="card">
+    <div style="padding:14px">
+      ${navHtml}
+      <div class="cal-hdr">${hdrs}</div>
+      <div class="cal-grid">${cells}</div>
+    </div>
+  </div>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;margin-top:4px;padding:0 2px">
+    <span style="display:flex;align-items:center;gap:4px"><span style="width:10px;height:10px;border-radius:2px;background:var(--accl);border:1px solid var(--acc);display:inline-block"></span>มีงาน</span>
+    <span style="display:flex;align-items:center;gap:4px"><span style="width:10px;height:10px;border-radius:2px;background:var(--redl);border:1px solid var(--red);display:inline-block"></span>เกินกำหนด</span>
+    <span style="display:flex;align-items:center;gap:4px"><span style="width:10px;height:10px;border-radius:2px;background:#FEE2E2;border:1px solid #FECACA;display:inline-block"></span>วันหยุด</span>
+    <span style="display:flex;align-items:center;gap:4px">จุดสี = ผู้รับผิดชอบ</span>
+    ${Object.entries(MB).map(([,m])=>`<span style="display:flex;align-items:center;gap:3px"><span style="width:8px;height:8px;border-radius:50%;background:${m.c};display:inline-block"></span>${m.name}</span>`).join("")}
+  </div>
+  ${holLegend}`;
+}
+function calPrev(){const d=D.calView;if(d.month===0){d.year--;d.month=11;}else d.month--;save();rCal();}
+function calNext(){const d=D.calView;if(d.month===11){d.year++;d.month=0;}else d.month++;save();rCal();}
+function openCalDay(ds){
+  const evs=D.tasks.filter(t=>(t.date===ds||t.dl===ds));
+  const hol=HOL[ds];
+  document.getElementById("mcd-t").textContent=fD(ds)+(hol?` — ${hol}`:"");
+  const body=document.getElementById("mcd-body");
+  body.innerHTML=hol?`<div class="tg tg-hol" style="margin-bottom:10px">${hol}</div>`:"";
+  if(!evs.length&&!hol){body.innerHTML+=`<div style="text-align:center;padding:20px;color:var(--tx3)">ไม่มีงานวันนี้</div>`;return;}
+  body.innerHTML+=evs.map(t=>taskItem(t,false)).join("");
+  oi("m-cal-day");
+}
+
+// ═══════════════════════════════════════════
+// TIMELINE
+// ═══════════════════════════════════════════
+function rTl(){
+  const byDate={},indByDate={};
+  D.tasks.filter(t=>t.kind==="group").forEach(t=>{(byDate[t.date]=byDate[t.date]||[]).push(t);});
+  D.tasks.filter(t=>t.kind==="individual").forEach(t=>{(indByDate[t.dl]=indByDate[t.dl]||[]).push(t);});
+  const dates=[...new Set(D.tasks.filter(t=>t.kind==="group").map(t=>t.date))].sort();
+  let html=`<div style="margin-bottom:10px"><button class="btn btn-g btn-sm" onclick="oi('m-task');document.getElementById('ft-k').value='group';onTK()">+ งานกลุ่ม</button></div>`;
+  dates.forEach(date=>{
+    const gt=byDate[date]||[],it=indByDate[date]||[],all=[...gt,...it];
+    const dn=all.filter(t=>t.done).length,p=all.length>0?Math.round(dn/all.length*100):0;
+    const td=isTD(date),od=isOD(date)&&p<100,done=p===100&&all.length>0;
+    const hol=HOL[date];
+    const bdr=td?"border-color:var(--acc);background:var(--accl)":od?"border-color:var(--red);background:var(--redl)":done?"border-color:var(--gnb);background:var(--gnl)":hol?"border-color:#FECACA;background:#FEF2F2":"";
+    html+=`<div class="card" style="${bdr};margin-bottom:7px">
+      <div class="ch" style="cursor:pointer" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display===''?'none':''">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${td?`<span class="tg tg-today">TODAY</span>`:""}${od?`<span class="tg tg-od">เกินกำหนด</span>`:""}${done?`<span class="tg tg-done">✓ เสร็จ</span>`:""}
+          <span style="font-weight:600">${fD(date)}</span>
+          ${hol?`<span class="tg tg-hol">${hol}</span>`:""}
+          ${it.length>0?`<span class="tg tg-dl">+${it.length} deadline</span>`:""}
+        </div>
+        <div style="display:flex;align-items:center;gap:7px">
+          <div style="width:44px;height:3px;background:var(--bd);border-radius:2px;overflow:hidden"><div style="width:${p}%;height:100%;background:${done?"var(--gn)":od?"var(--red)":"var(--gn)"};border-radius:2px"></div></div>
+          <span style="font-size:10px;color:var(--tx3);font-family:'SF Mono','Courier New',monospace">${dn}/${all.length}</span>
+        </div>
+      </div>
+      <div>${all.map(t=>taskItem(t,false)).join("")}</div>
+    </div>`;
+  });
+  document.getElementById("p-timeline").innerHTML=html;
+  setTimeout(()=>{const el=document.querySelector("[style*='var(--accl)']");if(el)el.scrollIntoView({behavior:"smooth",block:"center"});},200);
+}
+
+// ═══════════════════════════════════════════
+// MEMBERS
+// ═══════════════════════════════════════════
+function rMb(){
+  document.getElementById("p-members").innerHTML=Object.entries(MB).map(([id,m])=>{
+    const ts=D.tasks.filter(t=>t.kind==="individual"&&(t.who||[]).includes(id)).sort((a,b)=>(a.dl||"").localeCompare(b.dl||""));
+    const dn=ts.filter(t=>t.done).length,od=ts.filter(t=>!t.done&&t.dl&&isOD(t.dl));
+    const p=ts.length>0?Math.round(dn/ts.length*100):0;
+    return`<div class="card">
+      <div class="ch" style="background:${m.bg}">
+        <h2 style="color:${m.c}">${m.e} ${m.name} <span style="font-size:11px;font-weight:400;opacity:.7">(${m.en})</span></h2>
+        <div style="display:flex;align-items:center;gap:7px">
+          ${od.length?`<span class="tg tg-od">⚠️ ${od.length} เกิน</span>`:""}
+          <button class="btn btn-sm" style="background:${m.c};color:#fff" onclick="sendReminder('${id}')">📧 Remind</button>
+        </div>
+      </div>
+      <div style="padding:10px 14px"><div class="pr"><div class="pl"><span>ความคืบหน้า</span><span style="font-weight:700;color:${m.c}">${p}%</span></div><div class="pb"><div class="pf" style="width:${p}%;background:${m.c}"></div></div></div></div>
+      ${ts.map(t=>taskItem(t,true)).join("")}
+      ${!ts.length?`<div style="padding:16px;text-align:center;color:var(--tx3);font-size:13px">📭 ไม่มีงาน</div>`:""}
+    </div>`;
+  }).join("");
+}
+
+// ═══════════════════════════════════════════
+// CHECKLIST
+// ═══════════════════════════════════════════
+function rCl(){
+  const cats=[
+    {id:"research",l:"🔬 งานวิจัย",c:"#1E5C2A"},
+    {id:"pitchdeck",l:"📊 Pitch Deck",c:"#1A5098"},
+    {id:"pilot",l:"🎬 Pilot หนัง",c:"#8A6412"},
+    {id:"inno",l:"🎪 Innovation Day",c:"#5C2E7A"},
+    {id:"general",l:"📋 ทั่วไป",c:"#374151"},
+  ];
+  let html=`<div style="margin-bottom:10px"><button class="btn btn-g btn-sm" onclick="oi('m-task');document.getElementById('ft-k').value='checklist';onTK()">+ เพิ่ม Checklist</button></div>`;
+  cats.forEach(cat=>{
+    const ts=D.tasks.filter(t=>t.kind==="checklist"&&t.cat===cat.id);
+    if(!ts.length)return;
+    const dn=ts.filter(t=>t.done).length,p=Math.round(dn/ts.length*100);
+    html+=`<div class="card" style="border-left:4px solid ${cat.c}">
+      <div class="ch" style="cursor:pointer" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display===''?'none':''">
+        <h2 style="color:${cat.c}">${cat.l}</h2>
+        <div style="display:flex;align-items:center;gap:7px">
+          <div style="width:50px;height:4px;background:var(--bd);border-radius:2px;overflow:hidden"><div style="width:${p}%;height:100%;background:${cat.c}"></div></div>
+          <span style="font-size:12px;font-weight:700;color:${cat.c};font-family:'SF Mono','Courier New',monospace">${dn}/${ts.length}</span>
+        </div>
+      </div>
+      <div>${ts.map(t=>`<div class="ti${t.done?" done":""}"><button class="ck${t.done?" on":""}" onclick="tog('${t.id}')">${t.done?"✓":""}</button><span class="tt">${esc(t.name)}</span><div class="tac"><button class="ib" onclick="delTask('${t.id}')">🗑️</button></div></div>`).join("")}</div>
+    </div>`;
+  });
+  document.getElementById("p-checklist").innerHTML=html;
+}
+
+// ═══════════════════════════════════════════
+// INNOVATION DAY
+// ═══════════════════════════════════════════
+function rInno(){
+  const inno=D.inno||{};const acts=inno.activities||[];
+  document.getElementById("p-inno").innerHTML=`
+  <div style="background:linear-gradient(135deg,#5C2E7A,#1C3D5A);border-radius:var(--r);padding:16px 20px;color:#fff;margin-bottom:12px">
+    <div style="font-size:10px;opacity:.6;letter-spacing:1px;text-transform:uppercase;margin-bottom:3px">🎪 INNOVATION DAY</div>
+    <div style="font-size:30px;font-weight:700;font-family:'SF Mono','Courier New',monospace">${daysLeft(INNO)} วัน</div>
+    <div style="font-size:12px;opacity:.65;margin-top:2px">2–3 พฤษภาคม 2569</div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>💡 Concept งาน</h2><button class="btn btn-h btn-sm" onclick="editConcept()">✏️ แก้ไข</button></div>
+    <div style="padding:12px 14px;font-size:13px;color:var(--tx2);line-height:1.8">${esc(inno.concept)||`<span style="color:var(--tx3)">ยังไม่ได้กำหนด</span>`}</div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>🎭 กิจกรรมที่จะจัด</h2><button class="btn btn-g btn-sm" onclick="addAct()">+ เพิ่ม</button></div>
+    <div>${acts.map((a,i)=>`<div style="border-bottom:1px solid var(--bd)">
+      <div style="padding:10px 14px;display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display===''?'none':''">
+        <div style="display:flex;align-items:center;gap:9px">
+          <button class="ck${a.done?" on":""}" onclick="event.stopPropagation();togAct(${i})">${a.done?"✓":""}</button>
+          <div><div style="font-weight:600;font-size:13px">${esc(a.name)}</div><div style="font-size:11px;color:var(--tx3)">${esc(a.desc)}</div></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">${stPill(a.status)}<span style="font-size:10px;color:var(--tx3)">▼</span></div>
+      </div>
+      <div style="padding:10px 14px;background:var(--bg);display:none">
+        <div style="font-size:12px;font-weight:700;color:var(--tx3);margin-bottom:4px">🛒 สิ่งที่ต้องใช้:</div>
+        <div style="font-size:13px;color:var(--tx2)">${esc(a.needs)||"ยังไม่ระบุ"}</div>
+        <div style="margin-top:8px;display:flex;gap:6px">
+          <button class="btn btn-sm btn-h" onclick="editAct(${i})">✏️ แก้ไข</button>
+          <button class="btn btn-sm btn-h" onclick="delAct(${i})">🗑️ ลบ</button>
+        </div>
+      </div>
+    </div>`).join("")}
+    ${!acts.length?`<div style="padding:24px;text-align:center;color:var(--tx3)">ยังไม่มีกิจกรรม — กด + เพิ่ม</div>`:""}</div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>✅ Checklist Innovation Day</h2></div>
+    <div>${D.tasks.filter(t=>t.kind==="checklist"&&t.cat==="inno").map(t=>taskItem(t,true)).join("")}</div>
+  </div>`;
+}
+function editConcept(){const c=prompt("Concept งาน:",D.inno.concept||"");if(c!==null){D.inno.concept=c;save();rInno();}}
+function addAct(){const n=prompt("ชื่อกิจกรรม:");if(!n)return;const desc=prompt("คำอธิบาย:")||"";const needs=prompt("สิ่งที่ต้องใช้:")||"";D.inno.activities.push({id:uid(),name:n,desc,needs,status:"todo",done:false});save();rInno();}
+function editAct(i){const a=D.inno.activities[i];a.name=prompt("ชื่อ:",a.name)||a.name;a.desc=prompt("คำอธิบาย:",a.desc)||a.desc;a.needs=prompt("สิ่งที่ต้องใช้:",a.needs)||a.needs;a.status=prompt("สถานะ (todo/wip/done/idea):",a.status)||a.status;save();rInno();}
+function delAct(i){if(confirm("ลบ?")){ D.inno.activities.splice(i,1);save();rInno();}}
+function togAct(i){D.inno.activities[i].done=!D.inno.activities[i].done;save();rInno();}
+
+// ═══════════════════════════════════════════
+// EXPERTS
+// ═══════════════════════════════════════════
+function rExp(){
+  const exps=D.experts;
+  const cs=["#1C3D5A","#1E5C2A","#8A6412","#5C2E7A","#A01E1E"];
+  document.getElementById("p-experts").innerHTML=`
+  <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+    <button class="btn btn-g btn-sm" onclick="openAddExp()">+ เพิ่มผู้ทรง</button>
+    ${["confirmed","contact","wait","idea","no"].map(s=>{const n=exps.filter(e=>e.status===s).length;return n?`<span style="font-size:11px;padding:3px 10px;border-radius:20px;background:var(--bg);border:1px solid var(--bd2)">${stPill(s).match(/>(.+?)</)?.[1]||s} (${n})</span>`:""}).join("")}
+  </div>
+  ${!exps.length?`<div class="card"><div style="padding:50px;text-align:center;color:var(--tx3)"><div style="font-size:40px;margin-bottom:10px">🎓</div><div>ยังไม่มีผู้ทรงคุณวุฒิ<br>กด + เพิ่มผู้ทรง</div></div></div>`:
+  exps.map(e=>{
+    let h=0;for(const c of (e.name||""))h=(h*31+c.charCodeAt(0))%cs.length;
+    const m=e.owner?MB[e.owner]:null;
+    return`<div class="exp-card">
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <div style="width:40px;height:40px;border-radius:50%;background:${cs[h]};color:#fff;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;flex-shrink:0">${(e.name||"?").slice(0,1)}</div>
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:6px">
+            <div>
+              <div style="font-weight:700;font-size:14px">${esc(e.name)}</div>
+              ${e.pos?`<div style="font-size:12px;color:var(--tx3)">${esc(e.pos)}</div>`:""}
+              ${e.field?`<div style="font-size:11px;color:var(--tx3)">${esc(e.field)}</div>`:""}
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+              ${stPill(e.status)}
+              <span style="font-size:10px;font-weight:700;padding:2px 7px;border-radius:10px;background:${e.mode==="onsite"?"var(--gnl)":"var(--accl)"};color:${e.mode==="onsite"?"var(--gn)":"var(--acc)"}">${e.mode==="onsite"?"📍 Onsite":e.mode==="online"?"💻 Online":"❓ TBD"}</span>
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:7px;font-size:12px">
+            ${e.phone?`<a href="tel:${e.phone}" style="color:var(--acc)">📞 ${esc(e.phone)}</a>`:""}
+            ${e.email?`<a href="mailto:${e.email}" style="color:var(--acc)">✉️ ${esc(e.email)}</a>`:""}
+            ${e.date?`<span style="color:var(--tx3)">📅 ${fD(e.date)}</span>`:""}
+            ${m?mChip(e.owner):""}
+          </div>
+          ${e.note?`<div style="font-size:12px;color:var(--tx2);margin-top:5px;background:var(--bg);border-radius:6px;padding:5px 8px">📝 ${esc(e.note)}</div>`:""}
+          <div style="display:flex;gap:6px;margin-top:8px">
+            <button class="btn btn-sm btn-h" onclick="openEditExp('${e.id}')">✏️ แก้ไข</button>
+            <button class="btn btn-sm btn-h" onclick="delExp('${e.id}')">🗑️ ลบ</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }).join("")}`;
+}
+function openAddExp(){document.getElementById("me-t").textContent="เพิ่มผู้ทรงคุณวุฒิ";["ee-id","ee-name","ee-pos","ee-field","ee-phone","ee-email","ee-date","ee-note"].forEach(id=>document.getElementById(id).value="");document.getElementById("ee-mode").value="tbd";document.getElementById("ee-st").value="idea";document.getElementById("ee-own").value="";oi("m-exp");}
+function openEditExp(id){const e=D.experts.find(x=>x.id===id);if(!e)return;document.getElementById("me-t").textContent="แก้ไขผู้ทรง";document.getElementById("ee-id").value=id;document.getElementById("ee-name").value=e.name||"";document.getElementById("ee-pos").value=e.pos||"";document.getElementById("ee-field").value=e.field||"";document.getElementById("ee-phone").value=e.phone||"";document.getElementById("ee-email").value=e.email||"";document.getElementById("ee-mode").value=e.mode||"tbd";document.getElementById("ee-date").value=e.date||"";document.getElementById("ee-st").value=e.status||"idea";document.getElementById("ee-own").value=e.owner||"";document.getElementById("ee-note").value=e.note||"";oi("m-exp");}
+function saveExp(){const n=document.getElementById("ee-name").value.trim();if(!n){alert("ใส่ชื่อด้วย");return;}const eid=document.getElementById("ee-id").value;const ex={id:eid||uid(),name:n,pos:document.getElementById("ee-pos").value,field:document.getElementById("ee-field").value,phone:document.getElementById("ee-phone").value,email:document.getElementById("ee-email").value,mode:document.getElementById("ee-mode").value,date:document.getElementById("ee-date").value,status:document.getElementById("ee-st").value,owner:document.getElementById("ee-own").value,note:document.getElementById("ee-note").value};if(eid){const i=D.experts.findIndex(x=>x.id===eid);if(i>=0)D.experts[i]=ex;}else D.experts.push(ex);save();cm("m-exp");rExp();}
+function delExp(id){if(confirm("ลบผู้ทรงนี้?")){D.experts=D.experts.filter(e=>e.id!==id);save();rExp();}}
+
+// ═══════════════════════════════════════════
+// SPONSORS
+// ═══════════════════════════════════════════
+function rSp(){
+  const pilot=D.sponsors.filter(s=>s.phase==="pilot");
+  const inno2=D.sponsors.filter(s=>s.phase==="inno");
+  const cs=["#1C3D5A","#1E5C2A","#8A6412","#5C2E7A","#A01E1E"];
+  function spCard(s){
+    let h=0;for(const c of s.name)h=(h*31+c.charCodeAt(0))%cs.length;
+    const dn=s.done||[];
+    const dPct=s.delivs?.length>0?Math.round(dn.length/s.delivs.length*100):0;
+    return`<div class="sp-card">
+      <div class="ch"><h2><span style="width:30px;height:30px;border-radius:7px;background:${cs[h]};color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">${s.name.slice(0,2)}</span>${esc(s.name)}</h2>
+        <div style="display:flex;align-items:center;gap:6px">${s.ig?`<a href="https://instagram.com/${s.ig.replace('@','')}" target="_blank" style="font-size:11px;color:var(--acc)">${esc(s.ig)}</a>`:""} ${stPill(s.status)}</div>
+      </div>
+      <div style="padding:8px 14px">
+        ${s.give?`<div style="font-size:12px;color:var(--tx2);margin-bottom:6px">🎁 ${esc(s.give)}</div>`:""}
+        ${s.delivs?.length?`<div style="height:3px;background:var(--bd);border-radius:2px;overflow:hidden;margin-bottom:6px"><div style="width:${dPct}%;height:100%;background:var(--gn);border-radius:2px"></div></div>`:""} 
+        ${(s.delivs||[]).map((dl,i)=>`<div class="ti${dn.includes(i)?" done":""}">
+          <button class="ck${dn.includes(i)?" on":""}" onclick="togSD('${s.id}',${i})">${dn.includes(i)?"✓":""}</button>
+          <span class="tt">${esc(dl)}</span>
+        </div>`).join("")}
+      </div>
+    </div>`;
+  }
+  const totalDl=pilot.flatMap(s=>s.delivs||[]).length;
+  const doneDl=pilot.reduce((acc,s)=>{return acc+(s.done||[]).length;},0);
+  document.getElementById("p-sponsors").innerHTML=`
+  <div class="card" style="margin-bottom:12px"><div style="padding:12px 14px">
+    <div class="pr"><div class="pl"><span style="font-weight:600">Deliverables Pilot รวม</span><span style="font-weight:700;color:var(--gn);font-family:'SF Mono','Courier New',monospace">${doneDl}/${totalDl}</span></div><div class="pb"><div class="pf" style="width:${totalDl>0?Math.round(doneDl/totalDl*100):0}%;background:var(--gn)"></div></div></div>
+  </div></div>
+  <div style="font-size:11px;font-weight:700;color:var(--tx3);letter-spacing:1px;text-transform:uppercase;margin-bottom:8px">🎬 Pilot Sponsors (${pilot.length})</div>
+  ${pilot.map(s=>spCard(s)).join("")}
+  <div style="font-size:11px;font-weight:700;color:var(--tx3);letter-spacing:1px;text-transform:uppercase;margin:16px 0 8px">🎪 Innovation Day Sponsors (${inno2.length})</div>
+  ${inno2.length?inno2.map(s=>spCard(s)).join(""):`<div class="card"><div style="padding:24px;text-align:center;color:var(--tx3)">กำลังหา Sponsor Innovation Day</div></div>`}`;
+}
+function togSD(spId,idx){const s=D.sponsors.find(x=>x.id===spId);if(!s)return;if(!s.done)s.done=[];const i=s.done.indexOf(idx);if(i>=0)s.done.splice(i,1);else s.done.push(idx);save();rSp();}
+
+// ═══════════════════════════════════════════
+// CREW
+// ═══════════════════════════════════════════
+function getDeptCrew(pos){
+  const p=(pos||"").toLowerCase();
+  if(p.includes("executive")||p.includes(" ep"))return{l:"Executive Producer",c:"#1E5C2A"};
+  if(p.includes("co-producer")||p.includes("co producer"))return{l:"Co-Producer",c:"#2E7D32"};
+  if(p.includes("producer")&&!p.includes("co"))return{l:"Producer",c:"#1E5C2A"};
+  if(p.includes("director")&&!p.includes("art"))return{l:"Director",c:"#1A4A7A"};
+  if(p.includes("script"))return{l:"Script",c:"#1A4A7A"};
+  if(p.includes("casting")||p.includes("ad2"))return{l:"Casting",c:"#5C2E7A"};
+  if(p.includes(" ad")&&!p.includes("art"))return{l:"AD",c:"#5C2E7A"};
+  if(p.includes("art director"))return{l:"Art Director",c:"#8A6412"};
+  if(p.includes("art"))return{l:"Art Crew",c:"#A0522D"};
+  if(p.includes("gaffer")||p.includes("ac")||p.includes("best boy")||p.includes("dit")||p.includes("boom")||p.includes("sound")||p.includes("special"))return{l:"Camera/Sound",c:"#1967D2"};
+  if(p.includes("slate")||p.includes("report")||p.includes("bts"))return{l:"Camera/Sound",c:"#1967D2"};
+  if(p.includes("costume"))return{l:"Costume",c:"#9D174D"};
+  if(p.includes("makeup")||p.includes("make"))return{l:"Makeup",c:"#B45309"};
+  if(p.includes("props"))return{l:"Props",c:"#6D4C41"};
+  if(p.includes("นักแสดง")||p.includes("cast")||p.includes("extra"))return{l:"นักแสดง/Extra",c:"#065F46"};
+  return{l:"Crew",c:"#374151"};
+}
+const DEPT_ORDER={"Executive Producer 👑":0,"Executive Producer":0,"Director":1,"Producer":2,"Co-Producer":3,"Script":4,"Casting":5,"AD":6,"Art Director":7,"Art Crew":8,"Camera/Sound":9,"Costume":10,"Makeup":11,"Props":12,"นักแสดง/Extra":13,"Crew":99};
+function sortCrewByDept(a,b){
+  const da=DEPT_ORDER[getDeptCrew(a.pos).l]??50;
+  const db=DEPT_ORDER[getDeptCrew(b.pos).l]??50;
+  return da-db;
+}
+function rCrew(){
+  const depts=[...new Set(CREW.map(c=>(c.ep?{l:'Executive Producer',c:'#1E5C2A'}:getDeptCrew(c.pos)).l))].sort();
+  // EP members first
+const epFirst=[...CREW].sort((a,b)=>{
+  if(a.ep&&!b.ep)return -1;if(!a.ep&&b.ep)return 1;
+  return sortCrewByDept(a,b);
+});
+const sorted=epFirst;
+  const filtered=sorted.filter(c=>{
+    const q=crewQ.toLowerCase();
+    const mq=!q||[c.nick,c.name,c.pos,c.phone,c.ig].some(v=>(v||"").toLowerCase().includes(q));
+    const md=!crewDept||getDeptCrew(c.pos).l===crewDept;
+    return mq&&md;
+  });
+  const cs=["#1C3D5A","#1E5C2A","#8A6412","#5C2E7A","#A01E1E","#065F46","#374151"];
+  document.getElementById("p-crew").innerHTML=`
+  <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+    <div style="flex:1;min-width:160px;position:relative">
+      <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--tx3);pointer-events:none">🔍</span>
+      <input style="width:100%;padding:7px 12px 7px 30px;border:1.5px solid var(--bd2);border-radius:7px;font-size:13px;outline:none;background:var(--bg)" placeholder="ค้นหา..." value="${crewQ}" oninput="crewQ=this.value;rCrew()">
+    </div>
+    <select style="padding:7px 26px 7px 10px;border:1.5px solid var(--bd2);border-radius:7px;font-size:13px;outline:none;background:var(--bg);appearance:none" onchange="crewDept=this.value;rCrew()">
+      <option value="">ทุกตำแหน่ง</option>
+      ${depts.map(d=>`<option value="${d}" ${crewDept===d?"selected":""}>${d}</option>`).join("")}
+    </select>
+  </div>
+  <div style="font-size:12px;color:var(--tx3);margin-bottom:10px">แสดง ${filtered.length}/${sorted.length} คน · 🚗 มีรถ ${sorted.filter(c=>c.car).length} คน</div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px">
+    ${filtered.map(c=>{
+      const dept=c.ep?{l:'Executive Producer 👑',c:'#1E5C2A'}:getDeptCrew(c.pos);let h=0;for(const ch of c.nick)h=(h*31+ch.charCodeAt(0))%cs.length;
+      return`<div class="crew-card">
+        <div class="crew-top">
+          <div class="crew-av" style="background:${cs[h]}">${c.nick.slice(0,1)}</div>
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:700;font-size:13px">${esc(c.nick)}</div>
+            <div style="font-size:11px;color:var(--tx3)">${esc(c.name)}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:3px;margin-top:4px">
+              <span style="font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;background:${dept.c}20;color:${dept.c}">${dept.l}</span>
+              ${c.ep?`<span style="font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;background:var(--gnl);color:var(--gn)">👑 EP</span>`:""}
+              ${c.car?`<span style="font-size:10px;padding:1px 6px;border-radius:8px;background:var(--goldl);color:var(--gold)">🚗${c.carnum?" "+c.carnum:""}</span>`:""}
+            </div>
+            ${c.phone?`<div style="font-size:11px;color:var(--tx2);margin-top:3px">📞 <a href="tel:${c.phone}" style="color:var(--acc)">${c.phone}</a></div>`:""}
+            ${c.food?`<div style="font-size:10px;color:var(--gn)">✅ ${esc(c.food)}</div>`:""}
+            ${c.nofood&&c.nofood!=="-"?`<div style="font-size:10px;color:var(--red)">❌ ${esc(c.nofood)}</div>`:""}
+          </div>
+        </div>
+        <div class="crew-links">
+          ${c.ig&&c.ig!=="-"?`<a class="cl" href="https://instagram.com/${c.ig.replace('@','')}" target="_blank" style="color:#E1306C;border:1px solid #E1306C30;background:#FFF0F5">📷 ${c.ig}</a>`:""}
+          ${c.email?`<a class="cl" href="mailto:${c.email}" style="color:var(--acc);border:1px solid var(--accb);background:var(--accl)">✉️ Email</a>`:""}
+        </div>
+      </div>`;
+    }).join("")}
+  </div>`;
+}
+
+// ═══════════════════════════════════════════
+// FINANCE — Full Detail
+// ═══════════════════════════════════════════
+const FIN_COLLECTIONS=[
+  {round:1,amt:10000,per:2000,date:"22/12/2568",status:"paid",note:"2,000×5 คน"},
+  {round:2,amt:10000,per:2000,date:"06/01/2569",status:"paid",note:"2,000×5 คน"},
+  {round:3,amt:10000,per:2000,date:"15/01/2569",status:"paid",note:"2,000×5 คน"},
+  {round:4,amt:10000,per:2000,date:"01/03/2569",status:"paid",note:"2,000×5 คน"},
+  {round:5,amt:5000,per:1000,date:"08/03/2569",status:"paid",note:"1,000×5 คน"},
+  {round:6,amt:10000,per:2000,date:"11/03/2569",status:"paid",note:"2,000×5 คน"},
+  {round:7,amt:1500,per:500,date:"15/03/2569",status:"partial",note:"500×3 คน (แก้ม+เกี๊ยว+ออม) — มี่+กลีบบัว ยังไม่จ่าย 1,000"},
+  {round:8,amt:2500,per:500,date:"",status:"pending",note:"500×5 คน — ยังไม่ได้เก็บ"},
+];
+const FIN_EXPENSES=[
+  {cat:"🎬 Production",items:[
+    {name:"โอนน้องซัน รวม",amt:36400,note:"Production 26,000 + Art 4,400 + Location 2,000 + เพิ่ม 4,000",payer:""},
+  ]},
+  {cat:"🚗 ค่าเดินทาง",items:[
+    {name:"ค่ารถตู้ (รวม 2 วัน)",amt:4900,note:"2,250 + 2,650",payer:""},
+    {name:"Lalamove ขน Art กลับ",amt:371,note:"",payer:""},
+    {name:"Lalamove (15/3)",amt:175,note:"",payer:""},
+    {name:"ค่ารถข้าวปั้น",amt:250,note:"",payer:""},
+    {name:"ค่ารถน้องเปม",amt:145,note:"",payer:""},
+    {name:"ค่ารถเชา",amt:300,note:"",payer:""},
+    {name:"ค่ารถเอเทน",amt:91,note:"",payer:""},
+    {name:"ค่าน้ำมันตี้",amt:500,note:"",payer:""},
+    {name:"น้ำมันอิง",amt:300,note:"",payer:""},
+    {name:"รับ Sandy + Sun",amt:600,note:"",payer:""},
+  ]},
+  {cat:"🍱 อาหาร / น้ำ / ขนม",items:[
+    {name:"น้ำทีมกล้อง",amt:525,note:"",payer:""},
+    {name:"น้ำเมโล",amt:158,note:"",payer:""},
+    {name:"ถ่าน + น้ำแข็ง",amt:500,note:"",payer:""},
+    {name:"น้ำแข็ง (15/3)",amt:180,note:"",payer:""},
+    {name:"7-11",amt:596,note:"",payer:""},
+  ]},
+  {cat:"📍 ค่าสถานที่",items:[
+    {name:"ค่าสถานที่",amt:4000,note:"",payer:""},
+    {name:"ค่าไฟ",amt:200,note:"",payer:""},
+  ]},
+  {cat:"🎭 ค่าตัวนักแสดง",color:"#8A6412",items:[
+    {name:"น้ำไนล์",amt:2500,note:"",payer:"กองกลาง"},
+    {name:"กาย",amt:1500,note:"",payer:"กองกลาง"},
+    {name:"โอ้ค",amt:1500,note:"",payer:"กองกลาง"},
+    {name:"แพลนเน้ต",amt:2000,note:"",payer:"กองกลาง"},
+    {name:"ปัน",amt:1500,note:"",payer:"กองกลาง"},
+  ]},
+  {cat:"📦 จิปาถะ / อื่นๆ",items:[
+    {name:"ค่าปริ้น (รวม 2 ครั้ง)",amt:191,note:"181 + 10",payer:""},
+    {name:"ปริ้นบท",amt:60,note:"",payer:""},
+    {name:"Makeup",amt:329,note:"",payer:""},
+    {name:"ถ่าน wireless",amt:208,note:"",payer:""},
+    {name:"ค่าวอ",amt:400,note:"เกี๊ยวออกก่อน",payer:"เกี๊ยว"},
+    {name:"ค่าถุง + ทิชชู",amt:57,note:"",payer:""},
+  ]},
+];
+const FIN_DEBTS=[
+  {who:"แก้ม 🍑",amt:3500,note:"ออกค่านักแสดงก่อน — จ่ายนักแสดงครบแล้ว ยังต้องคืนแก้ม"},
+  {who:"เกี๊ยว 🥟",amt:500,note:"ออกค่าวอก่อน"},
+];
+const FIN_PENDING_COLL=[
+  {name:"มี่ 👾",amt:500,round:7},{name:"กลีบบัว 🐠",amt:500,round:7},
+  {name:"ทุกคน",amt:2500,round:8,note:"ยังไม่ได้เก็บเลย"},
+];
+
+let finOpenCats={};
+function rFin(){
+  const totalIncome=FIN_COLLECTIONS.filter(c=>c.status==="paid").reduce((s,c)=>s+c.amt,0);
+  const totalPend=FIN_COLLECTIONS.filter(c=>c.status!=="paid").reduce((s,c)=>s+c.amt,0);
+  const totalExp=FIN_EXPENSES.reduce((s,cat)=>s+cat.items.reduce((ss,i)=>ss+i.amt,0),0);
+  const balance=totalIncome-totalExp;
+  const totalDebt=FIN_DEBTS.reduce((s,d)=>s+d.amt,0);
+
+  // Summary
+  let html=`<div class="dcg" style="grid-template-columns:repeat(2,1fr)">
+    <div class="dc g"><div class="dn">฿${totalIncome.toLocaleString("th")}</div><div class="dl">💵 รายรับรวม</div></div>
+    <div class="dc r"><div class="dn">฿${totalExp.toLocaleString("th")}</div><div class="dl">🧾 รายจ่ายรวม</div></div>
+    <div class="dc ${balance>=0?"d":"r"}"><div class="dn">฿${Math.abs(balance).toLocaleString("th")}</div><div class="dl">${balance>=0?"💰 คงเหลือ":"⚠️ ขาด"}</div></div>
+    <div class="dc b"><div class="dn">฿${totalPend.toLocaleString("th")}</div><div class="dl">⏳ รอเก็บ</div></div>
+  </div>`;
+
+  // Debts — prominent
+  html+=`<div class="card" style="border:2px solid var(--red);margin-bottom:12px">
+    <div class="ch" style="background:var(--redl)"><h2 style="color:var(--red)">💸 ต้องคืนเงิน — รวม ฿${totalDebt.toLocaleString("th")}</h2></div>
+    <div>${FIN_DEBTS.map(d=>`<div style="display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--bd)">
+      <div style="flex:1"><div style="font-weight:700;font-size:14px">${d.who}</div><div style="font-size:12px;color:var(--tx3)">${d.note}</div></div>
+      <span style="font-size:18px;font-weight:700;color:var(--red);font-family:'SF Mono','Courier New',monospace">฿${d.amt.toLocaleString("th")}</span>
+    </div>`).join("")}</div>
+  </div>`;
+
+  // Collections
+  const paidR=FIN_COLLECTIONS.filter(c=>c.status==="paid");
+  html+=`<div class="card">
+    <div class="ch" style="cursor:pointer" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display===''?'none':''">
+      <h2>💵 การเก็บเงิน (${paidR.length}/8 ครั้ง)</h2>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span style="font-size:12px;font-weight:700;color:var(--gn)">฿${totalIncome.toLocaleString("th")}</span>
+        <span style="font-size:10px;color:var(--tx3)">▼</span>
+      </div>
+    </div>
+    <div>
+      <div style="overflow-x:auto;-webkit-overflow-scrolling:touch"><table style="width:100%;border-collapse:collapse;min-width:360px">
+        <thead><tr style="background:rgba(0,0,0,0.025)">
+          <th style="padding:7px 10px;font-size:11px;font-weight:700;color:var(--tx3);text-align:left;border-bottom:1px solid var(--bd);white-space:nowrap">ครั้ง</th>
+          <th style="padding:7px 10px;font-size:11px;font-weight:700;color:var(--tx3);text-align:left;border-bottom:1px solid var(--bd);white-space:nowrap">วันที่</th>
+          <th style="padding:7px 10px;font-size:11px;font-weight:700;color:var(--tx3);text-align:right;border-bottom:1px solid var(--bd);white-space:nowrap">คน/บาท</th>
+          <th style="padding:7px 10px;font-size:11px;font-weight:700;color:var(--tx3);text-align:right;border-bottom:1px solid var(--bd);white-space:nowrap">รวม</th>
+          <th style="padding:7px 10px;font-size:11px;font-weight:700;color:var(--tx3);border-bottom:1px solid var(--bd)">สถานะ</th>
+        </tr></thead>
+        <tbody>
+          ${FIN_COLLECTIONS.map(c=>`<tr style="${c.status!=="paid"?"background:var(--goldl)":""}">
+            <td style="padding:8px 14px;font-size:13px;font-weight:700;border-bottom:1px solid var(--bd)">ครั้งที่ ${c.round}</td>
+            <td style="padding:8px 14px;font-size:12px;color:var(--tx3);border-bottom:1px solid var(--bd)">${c.date||"—"}</td>
+            <td style="padding:8px 14px;font-size:12px;text-align:right;border-bottom:1px solid var(--bd)">฿${c.per.toLocaleString("th")}×5</td>
+            <td style="padding:8px 14px;font-size:13px;font-weight:700;color:${c.status==="paid"?"var(--gn)":"var(--gold)"};font-family:'SF Mono','Courier New',monospace;text-align:right;border-bottom:1px solid var(--bd)">฿${c.amt.toLocaleString("th")}</td>
+            <td style="padding:8px 14px;border-bottom:1px solid var(--bd)">
+              <span style="font-size:10px;font-weight:700;padding:2px 7px;border-radius:10px;background:${c.status==="paid"?"var(--gnl)":c.status==="partial"?"var(--goldl)":"var(--redl)"};color:${c.status==="paid"?"var(--gn)":c.status==="partial"?"var(--gold)":"var(--red)"}">
+                ${c.status==="paid"?"✅ ได้รับ":c.status==="partial"?"⚡ บางส่วน":"⏳ รอ"}
+              </span>
+              ${c.note?`<div style="font-size:10px;color:var(--tx3);margin-top:2px">${c.note}</div>`:""}
+            </td>
+          </tr>`).join("")}
+          <tr style="background:var(--gnl)">
+            <td colspan="3" style="padding:9px 14px;font-weight:700;color:var(--gn)">รวมเก็บได้</td>
+            <td style="padding:9px 14px;font-size:15px;font-weight:700;color:var(--gn);font-family:'SF Mono','Courier New',monospace;text-align:right">฿${totalIncome.toLocaleString("th")}</td>
+            <td></td>
+          </tr>
+        </tbody>
+      </table></div>
+    </div>
+  </div>`;
+
+  // Pending collection
+  html+=`<div class="card" style="border-color:var(--goldb)">
+    <div class="ch" style="background:var(--goldl)"><h2 style="color:var(--gold)">⏳ เงินที่ยังเก็บไม่ได้ — ฿${FIN_PENDING_COLL.reduce((s,p)=>s+p.amt,0).toLocaleString("th")}</h2></div>
+    <div>${FIN_PENDING_COLL.map(p=>`<div style="display:flex;align-items:center;gap:12px;padding:11px 16px;border-bottom:1px solid var(--bd)">
+      <div style="flex:1"><div style="font-weight:600">ครั้งที่ ${p.round} — ${p.name}</div>${p.note?`<div style="font-size:11px;color:var(--tx3)">${p.note}</div>`:""}</div>
+      <span style="font-weight:700;color:var(--gold);font-family:'SF Mono','Courier New',monospace;font-size:15px">฿${p.amt.toLocaleString("th")}</span>
+    </div>`).join("")}</div>
+  </div>`;
+
+  // Expenses by category
+  html+=`<div style="font-size:11px;font-weight:700;color:var(--tx3);letter-spacing:1px;text-transform:uppercase;margin:16px 0 8px">🧾 รายจ่ายแยกหมวด</div>`;
+  FIN_EXPENSES.forEach((cat,ci)=>{
+    const catTotal=cat.items.reduce((s,i)=>s+i.amt,0);
+    const pct=totalExp>0?Math.round(catTotal/totalExp*100):0;
+    const isOpen=finOpenCats[ci]!==false;
+    html+=`<div class="card" style="margin-bottom:8px;border-left:3px solid var(--red)">
+      <div style="padding:10px 14px;display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="finOpenCats[${ci}]=!finOpenCats[${ci}];rFin()">
+        <div>
+          <span style="font-weight:700;font-size:13px">${cat.cat}</span>
+          <span style="font-size:10px;color:var(--tx3);margin-left:6px">${cat.items.length} รายการ · ${pct}%</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span style="font-weight:700;font-size:13px;color:var(--red);font-family:'SF Mono','Courier New',monospace">฿${catTotal.toLocaleString("th")}</span>
+          <span style="font-size:10px;color:var(--tx3)">${isOpen?"▲":"▼"}</span>
+        </div>
+      </div>
+      ${isOpen?`<div style="border-top:1px solid var(--bd)">
+        <table style="width:100%;border-collapse:collapse">
+          ${cat.items.map(item=>`<tr style="border-bottom:1px solid var(--bd)">
+            <td style="padding:8px 14px 8px 20px;font-size:13px">${item.name}${item.payer?` <span style="font-size:10px;color:var(--gold)">(${item.payer}ออกก่อน)</span>`:""}</td>
+            ${item.note?`<td style="padding:8px 8px;font-size:11px;color:var(--tx3)">${item.note}</td>`:`<td></td>`}
+            <td style="padding:8px 14px;font-size:13px;font-weight:700;color:var(--red);font-family:'SF Mono','Courier New',monospace;text-align:right;white-space:nowrap">฿${item.amt.toLocaleString("th")}</td>
+          </tr>`).join("")}
+          <tr style="background:var(--redl)">
+            <td style="padding:8px 14px 8px 20px;font-weight:700;color:var(--red)">รวม ${cat.cat}</td>
+            <td></td>
+            <td style="padding:8px 14px;font-weight:700;color:var(--red);font-family:'SF Mono','Courier New',monospace;text-align:right">฿${catTotal.toLocaleString("th")}</td>
+          </tr>
+        </table>
+      </div>`:``}
+    </div>`;
+  });
+
+  // Grand total
+  html+=`<div style="background:var(--redl);border:2px solid var(--redb);border-radius:var(--r);padding:14px 16px;display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+    <span style="font-size:15px;font-weight:700;color:var(--red)">💰 รวมรายจ่ายทั้งหมด</span>
+    <span style="font-size:22px;font-weight:700;color:var(--red);font-family:'SF Mono','Courier New',monospace">฿${totalExp.toLocaleString("th")}</span>
+  </div>`;
+
+  // Budget breakdown น้องซัน
+  const budgetItems=[
+    {l:"🎬 Production",a:10000,note:"ค่าผลิต"},
+    {l:"🎨 Art",a:10000,note:"ค่า Art"},
+    {l:"📍 Location",a:3000,note:"ค่าสถานที่"},
+    {l:"✂️ ตัดต่อ",a:5000,note:"Post Production"},
+    {l:"🍱 อาหาร 3 มื้อ",a:6000,note:"วันถ่าย"},
+    {l:"🎬 วัน Set + Workshop",a:2000,note:""},
+    {l:"🥤 Snack & Drink",a:400,note:""},
+  ];
+  const budgetTotal=budgetItems.reduce((s,b)=>s+b.a,0);
+  html+=`<div class="card">
+    <div class="ch"><h2>🎬 Budget Breakdown — โอนน้องซัน ✅ ฿${budgetTotal.toLocaleString("th")}</h2></div>
+    <div style="overflow-x:auto;-webkit-overflow-scrolling:touch">
+    <table style="width:100%;border-collapse:collapse;min-width:280px">
+      ${budgetItems.map(r=>{
+        const pct=Math.round(r.a/budgetTotal*100);
+        return`<tr><td style="padding:9px 14px;font-size:13px;border-bottom:1px solid var(--bd)">${r.l}<span style="font-size:10px;color:var(--tx3);margin-left:5px">${r.note}</span></td>
+          <td style="padding:9px 14px;font-size:13px;font-family:'SF Mono','Courier New',monospace;font-weight:700;color:var(--acc);text-align:right;border-bottom:1px solid var(--bd);white-space:nowrap">฿${r.a.toLocaleString("th")}<span style="font-size:10px;color:var(--tx3);font-weight:400;margin-left:4px">${pct}%</span></td></tr>`;
+      }).join("")}
+      <tr style="background:var(--accl)"><td style="padding:10px 14px;font-size:14px;font-weight:700;color:var(--acc)">รวมโอน</td><td style="padding:10px 14px;font-size:16px;font-family:'SF Mono','Courier New',monospace;font-weight:700;color:var(--acc);text-align:right">฿${budgetTotal.toLocaleString("th")}</td></tr>
+    </table>
+    </div>
+  </div>`;
+
+  document.getElementById("p-finance").innerHTML=html;
+}
+
+// ═══════════════════════════════════════════
+// RESOURCES — Full, Editable
+// ═══════════════════════════════════════════
+let resEditId=null;
+function getResources(){
+  if(!D.resources||!D.resources.length){D.resources=JSON.parse(JSON.stringify(DEFAULT_RESOURCES));}
+  return D.resources;
+}
+function rRes(){
+  const items=getResources();
+  const groups=[...new Set(items.map(r=>r.grp))];
+  const grpColors={"🎨 Presentation — กลุ่มเรา":"#5C2E7A","🎨 Pitch Deck & Design":"#1C3D5A","👥 Slide เพื่อน (Reference)":"#374151","📝 Google Docs — วิจัย":"#1A5098","📁 Google Drive":"#1E5C2A"};
+  const statusBadge={active:"",current:`<span style="font-size:9px;font-weight:700;padding:1px 6px;border-radius:8px;background:#FFF3CD;color:#8A6412;border:1px solid #E5D08A;margin-left:4px">🔥 กำลังจะถึง</span>`,upcoming:`<span style="font-size:9px;font-weight:700;padding:1px 6px;border-radius:8px;background:var(--accl);color:var(--acc);border:1px solid var(--accb);margin-left:4px">⏳ รอ</span>`,archive:`<span style="font-size:9px;padding:1px 6px;border-radius:8px;background:var(--bg);color:var(--tx3);border:1px solid var(--bd2);margin-left:4px">Archive</span>`,ref:`<span style="font-size:9px;padding:1px 6px;border-radius:8px;background:var(--bg);color:var(--tx3);margin-left:4px">Ref</span>`};
+  let html=`<div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap">
+    <button class="btn btn-g btn-sm" onclick="openAddRes()">＋ เพิ่ม Link</button>
+    <span style="font-size:12px;color:var(--tx3);align-self:center">${items.length} links รวม</span>
+  </div>`;
+  groups.forEach(grp=>{
+    const gc=grpColors[grp]||"#374151";
+    const gi=items.filter(r=>r.grp===grp);
+    html+=`<div class="card" style="border-left:4px solid ${gc};margin-bottom:10px">
+      <div class="ch"><h2 style="color:${gc}">${grp}</h2><span style="font-size:11px;color:var(--tx3)">${gi.length} items</span></div>
+      <div>
+        ${gi.map(r=>`<div class="rl" style="${r.status==="current"?"background:#FFFDE7;":r.status==="archive"?"opacity:.7;":""}">
+          <span style="font-size:15px">${r.ic}</span>
+          <div style="flex:1;min-width:0">
+            <span style="font-size:13px;font-weight:${r.status==="current"?"700":"500"}">${esc(r.name)}</span>
+            ${statusBadge[r.status]||""}
+          </div>
+          <div style="display:flex;gap:5px;align-items:center;flex-shrink:0">
+            ${r.url?`<a href="${esc(r.url)}" target="_blank" style="padding:4px 10px;border-radius:6px;font-size:11px;font-weight:600;color:#fff;background:${gc}">เปิด ↗</a>`:`<span style="font-size:11px;color:var(--tx3)">ไม่มี link</span>`}
+            <button onclick="openEditRes('${r.id}')" style="font-size:12px;padding:3px 6px;color:var(--tx3)">✏️</button>
+            <button onclick="delRes('${r.id}')" style="font-size:12px;padding:3px 6px;color:var(--tx3)">🗑️</button>
+          </div>
+        </div>`).join("")}
+      </div>
+    </div>`;
+  });
+  document.getElementById("p-resources").innerHTML=html;
+  // Ensure modal exists
+  if(!document.getElementById("m-res"))document.body.insertAdjacentHTML("beforeend",resModalHtml());
+}
+function resModalHtml(){return`<div class="ov h" id="m-res">
+<div class="mo">
+  <div class="moh"><h3 id="mr-t">เพิ่ม Link</h3><button onclick="cm('m-res')" style="font-size:17px;color:var(--tx3)">✕</button></div>
+  <div class="mob">
+    <input type="hidden" id="er-id">
+    <div class="fg"><label class="fl">ชื่อ *</label><input class="fi" id="rr-name" placeholder="ชื่อ link..."></div>
+    <div class="fg"><label class="fl">URL</label><input class="fi" id="rr-url" placeholder="https://..."></div>
+    <div class="fg"><label class="fl">หมวดหมู่</label>
+      <select class="fi fsel" id="rr-grp">
+        <option value="🎨 Presentation — กลุ่มเรา">🎨 Presentation — กลุ่มเรา</option>
+        <option value="🎨 Pitch Deck & Design">🎨 Pitch Deck & Design</option>
+        <option value="👥 Slide เพื่อน (Reference)">👥 Slide เพื่อน</option>
+        <option value="📝 Google Docs — วิจัย">📝 Google Docs</option>
+        <option value="📁 Google Drive">📁 Google Drive</option>
+        <option value="อื่นๆ">อื่นๆ</option>
+      </select>
+    </div>
+    <div class="fg"><label class="fl">Icon</label><input class="fi" id="rr-ic" placeholder="🎨"></div>
+    <div class="fg"><label class="fl">สถานะ</label>
+      <select class="fi fsel" id="rr-st">
+        <option value="active">✅ ใช้งานอยู่</option>
+        <option value="current">🔥 กำลังจะถึง</option>
+        <option value="upcoming">⏳ รอ</option>
+        <option value="archive">📦 Archive</option>
+        <option value="ref">📎 Reference</option>
+      </select>
+    </div>
+  </div>
+  <div class="mof"><button class="btn btn-h" onclick="cm('m-res')">ยกเลิก</button><button class="btn btn-g" onclick="saveRes()">💾 บันทึก</button></div>
+</div></div>`;}
+function openAddRes(){
+  if(!document.getElementById("m-res"))document.body.insertAdjacentHTML("beforeend",resModalHtml());
+  resEditId=null;document.getElementById("mr-t").textContent="เพิ่ม Link";
+  ["er-id","rr-name","rr-url"].forEach(id=>document.getElementById(id).value="");
+  document.getElementById("rr-ic").value="🔗";document.getElementById("rr-grp").value="📁 Google Drive";document.getElementById("rr-st").value="active";
+  oi("m-res");
+}
+function openEditRes(id){
+  if(!document.getElementById("m-res"))document.body.insertAdjacentHTML("beforeend",resModalHtml());
+  const r=getResources().find(x=>x.id===id);if(!r)return;
+  resEditId=id;document.getElementById("mr-t").textContent="แก้ไข Link";document.getElementById("er-id").value=id;
+  document.getElementById("rr-name").value=r.name||"";document.getElementById("rr-url").value=r.url||"";
+  document.getElementById("rr-ic").value=r.ic||"🔗";document.getElementById("rr-grp").value=r.grp||"📁 Google Drive";document.getElementById("rr-st").value=r.status||"active";
+  oi("m-res");
+}
+function saveRes(){
+  const name=document.getElementById("rr-name").value.trim();if(!name)return;
+  const eid=document.getElementById("er-id").value;
+  const item={id:eid||uid(),name,url:document.getElementById("rr-url").value.trim(),ic:document.getElementById("rr-ic").value||"🔗",grp:document.getElementById("rr-grp").value,status:document.getElementById("rr-st").value};
+  if(!D.resources)D.resources=JSON.parse(JSON.stringify(DEFAULT_RESOURCES));
+  if(eid){const i=D.resources.findIndex(x=>x.id===eid);if(i>=0)D.resources[i]=item;}else D.resources.push(item);
+  save();cm("m-res");rRes();
+}
+function delRes(id){if(confirm("ลบ link นี้?")){if(!D.resources)D.resources=JSON.parse(JSON.stringify(DEFAULT_RESOURCES));D.resources=D.resources.filter(r=>r.id!==id);save();rRes();}}
+
+// ═══════════════════════════════════════════
+// RESEARCH
+// ═══════════════════════════════════════════
+function rRs(){
+  const resCats=[{id:"research",l:"🔬 วิจัย",c:"#1E5C2A"},{id:"pitchdeck",l:"📊 Pitch Deck",c:"#1A5098"}];
+  let html=`<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">`;
+  resCats.forEach(cat=>{
+    const ts=D.tasks.filter(t=>t.kind==="checklist"&&t.cat===cat.id);
+    const dn=ts.filter(t=>t.done).length;const p=ts.length>0?Math.round(dn/ts.length*100):0;
+    html+=`<div class="card" style="border-left:4px solid ${cat.c}">
+      <div class="ch"><h2 style="color:${cat.c}">${cat.l}</h2><span style="font-size:12px;font-weight:700;color:${cat.c};font-family:'SF Mono','Courier New',monospace">${p}%</span></div>
+      <div>${ts.map(t=>`<div class="ti${t.done?" done":""}"><button class="ck${t.done?" on":""}" onclick="tog('${t.id}')">${t.done?"✓":""}</button><span class="tt">${esc(t.name)}</span></div>`).join("")}</div>
+    </div>`;
+  });
+  html+=`</div>
+  <div class="card">
+    <div class="ch"><h2>📄 Docs วิจัยโดยตรง</h2></div>
+    <div>${RESOURCES.filter(r=>r.cat==="docs").map(r=>`<div class="rl">
+      <span style="font-size:16px">${r.ic}</span>
+      <span style="flex:1;font-size:13px;font-weight:500">${esc(r.name)}</span>
+      ${r.url?`<a href="${esc(r.url)}" target="_blank" style="padding:4px 10px;border-radius:6px;font-size:11px;font-weight:600;color:#fff;background:var(--acc)">เปิด ↗</a>`:`<span style="font-size:11px;color:var(--tx3)">ยังไม่มี link</span>`}
+    </div>`).join("")}</div>
+  </div>`;
+  document.getElementById("p-research").innerHTML=html;
+}
+
+// ═══════════════════════════════════════════
+// NOTIFICATIONS
+// ═══════════════════════════════════════════
+function rNtf(){
+  const od=D.tasks.filter(t=>t.kind==="individual"&&!t.done&&t.dl&&isOD(t.dl));
+  const today2=D.tasks.filter(t=>t.kind==="individual"&&!t.done&&t.dl&&isTD(t.dl));
+  document.getElementById("p-notify").innerHTML=`
+  <div class="card">
+    <div class="ch"><h2>📧 ส่งแจ้งเตือน Gmail</h2></div>
+    <div style="padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px">
+      ${Object.entries(MB).map(([id,m])=>{
+        const mine=D.tasks.filter(t=>t.kind==="individual"&&(t.who||[]).includes(id)&&!t.done);
+        const oc=mine.filter(t=>t.dl&&isOD(t.dl)).length;
+        return`<div style="background:${m.bg};border:1.5px solid ${m.c}30;border-radius:8px;padding:10px">
+          <div style="font-weight:700;color:${m.c}">${m.e} ${m.name}</div>
+          <div style="font-size:11px;color:var(--tx3);margin-top:1px">${mine.length} งานค้าง${oc>0?` · ⚠️ ${oc} เกิน`:""}</div>
+          <button class="btn btn-sm" style="background:${m.c};color:#fff;margin-top:7px;width:100%" onclick="sendReminder('${id}')">📧 Remind</button>
+        </div>`;
+      }).join("")}
+    </div>
+    <div style="padding:0 12px 12px"><button class="btn btn-g" style="width:100%" onclick="sendAll()">📧 ส่งให้ทุกคนที่มีงานค้าง</button></div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>💬 LINE กลุ่ม — นับถอยหลังอัตโนมัติ</h2></div>
+    <div style="padding:12px">
+      <p style="font-size:12px;color:var(--tx2);margin-bottom:8px">ข้อความมีวันที่และนับถอยหลังอัตโนมัติ แก้ไขได้ก่อนส่ง</p>
+      <button class="btn btn-a btn-sm" onclick="openLineEditor()" style="width:100%;margin-bottom:8px">✍️ สร้าง + แก้ไขข้อความ LINE</button>
+      <textarea id="line-prev" style="display:none;width:100%;min-height:200px;padding:10px;border:1.5px solid var(--bd2);border-radius:7px;font-size:12px;line-height:1.7;resize:vertical;outline:none;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif" onfocus="this.style.borderColor='var(--acc)'" onblur="this.style.borderColor='var(--bd2)'"></textarea>
+      <button id="line-copy-btn" class="btn btn-g btn-sm" style="display:none;width:100%;margin-top:6px" onclick="copyLineFromEditor()">📋 คัดลอก</button>
+    </div>
+  </div>
+  ${od.length?`<div class="card" style="border-color:var(--redb)">
+    <div class="ch" style="background:var(--redl)"><h2 style="color:var(--red)">⚠️ เกินกำหนด ${od.length} รายการ</h2></div>
+    <div>${od.map(t=>taskItem(t,false)).join("")}</div>
+  </div>`:""}
+  ${today2.length?`<div class="card" style="border-color:var(--goldb)">
+    <div class="ch" style="background:var(--goldl)"><h2 style="color:var(--gold)">📅 ครบกำหนดวันนี้ ${today2.length} รายการ</h2></div>
+    <div>${today2.map(t=>taskItem(t,false)).join("")}</div>
+  </div>`:""}
+
+  <div class="card" style="border-color:var(--accb);margin-top:12px">
+    <div class="ch" style="background:var(--accl)"><h2 style="color:var(--acc)">💡 สิ่งที่ยังต้องทำ / ต้องพัฒนาต่อ</h2></div>
+    <div style="padding:12px 14px;display:grid;gap:6px">
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--bg);border-radius:6px;font-size:13px"><span>📹</span><span>เพิ่ม link Video Footage ที่ถ่ายมา (ยังไม่มีใน Resources)</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--bg);border-radius:6px;font-size:13px"><span>📷</span><span>เพิ่ม link รูปภาพ Production / BTS</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--bg);border-radius:6px;font-size:13px"><span>🎓</span><span>เพิ่มผู้ทรงคุณวุฒิ — ยังไม่มีข้อมูลเลย</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--bg);border-radius:6px;font-size:13px"><span>🎪</span><span>วางแผนกิจกรรม Innovation Day ให้ชัดเจนขึ้น</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:#FFFDE7;border-radius:6px;font-size:13px"><span>🔥</span><span>Presentation ครั้งที่ 6 — เพิ่ม link เมื่อพร้อม</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--bg);border-radius:6px;font-size:13px"><span>🎬</span><span>Pilot หนัง — อัพเดทความคืบหน้าตัดต่อใน Checklist</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--goldl);border-radius:6px;font-size:13px"><span>💰</span><span>เก็บเงินครั้งที่ 8 (500×5 = ฿2,500 บาท)</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--redl);border-radius:6px;font-size:13px"><span>💸</span><span>คืนเงินแก้ม 🍑 ฿3,500 + เกี๊ยว 🥟 ฿500</span></div>
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--redl);border-radius:6px;font-size:13px"><span>⚠️</span><span>มี่ 👾 + กลีบบัว 🐠 ยังค้างเงินครั้งที่ 7 คนละ ฿500</span></div>
+    </div>
+  </div>`;
+}
+
+function buildReminderBody(id){var m=MB[id],NL=String.fromCharCode(10),pend=D.tasks.filter(function(t){return t.kind==="individual"&&(t.who||[]).includes(id)&&!t.done;}),od=pend.filter(function(t){return t.dl&&isOD(t.dl);}),td=pend.filter(function(t){return t.dl&&isTD(t.dl);}),up=pend.filter(function(t){return t.dl&&!isOD(t.dl)&&!isTD(t.dl);}),dl2=daysLeft(INNO),lines=["สวัสดี "+m.name+" "+m.e,"","เหลือเวลาอีก "+dl2+" วัน ถึง Innovation Day","","งานค้างอยู่:"];if(od.length){lines.push("🔴 เกินกำหนด:");od.forEach(function(t){lines.push("  - "+t.name+" ("+fD(t.dl)+")");}); }if(td.length){lines.push("🟡 วันนี้:");td.forEach(function(t){lines.push("  - "+t.name);});}if(up.length){lines.push("🔵 กำลังจะถึง:");up.forEach(function(t){lines.push("  - "+t.name+" ("+fD(t.dl)+")");}); }lines.push("","กรุณา tick ✓ ด้วยนะคะ 🙏","ขอบคุณ 💛 ทีม Thesis");return lines.join(NL);}
+function sendReminder(id){
+  var m=MB[id];
+  var body=buildReminderBody(id);
+  var subj=encodeURIComponent("[Thesis Reminder] งานของ "+m.name);
+  var url="https://mail.google.com/mail/?view=cm&to="+encodeURIComponent(m.email)+"&su="+subj+"&body="+encodeURIComponent(body);
+  window.open(url,"_blank");
+}
+function sendAll(){Object.entries(MB).forEach(([id])=>{if(D.tasks.some(t=>t.kind==="individual"&&(t.who||[]).includes(id)&&!t.done))sendReminder(id);});}
+function copyLine(){
+  const s=stats();const dl=daysLeft(INNO);
+  const od=D.tasks.filter(t=>t.kind==="individual"&&!t.done&&t.dl&&isOD(t.dl));
+  let msg=`🎬 Thesis Hub Update\n📊 ความคืบหน้ารวม: ${s.pct}% (${s.done}/${s.total} งาน)\n⏳ เหลืออีก ${dl} วัน → Innovation Day\n`;
+  if(od.length){msg+=`\n⚠️ งานเกินกำหนด (${od.length} รายการ):\n`;od.forEach(t=>{const o=(t.who||[]).map(w=>MB[w]?.name||w).join(",");msg+=`• ${t.name} (${o})\n`;});}
+  msg+="\nกรุณา tick ✓ ว่าทำแล้วด้วยนะคะ 🙏";
+  navigator.clipboard.writeText(msg).then(()=>{document.getElementById("line-prev").style.display="block";document.getElementById("line-prev").textContent=msg;alert("คัดลอกแล้ว!");});
+}
+
+// ═══════════════════════════════════════════
+// TASK MODAL
+// ═══════════════════════════════════════════
+function oi(id){document.getElementById(id).classList.remove("h");}
+function cm(id){document.getElementById(id).classList.add("h");}
+function openEditTask(id){
+  const t=D.tasks.find(x=>x.id===id);if(!t)return;
+  document.getElementById("mt-t").textContent="แก้ไขงาน";
+  document.getElementById("et-id").value=id;
+  document.getElementById("ft-n").value=t.name||"";
+  document.getElementById("ft-k").value=t.kind||"group";
+  document.getElementById("ft-date").value=t.date||"";
+  document.getElementById("ft-dl").value=t.dl||"";
+  document.getElementById("ft-cat").value=t.cat||"general";
+  document.getElementById("ft-note").value=t.note||"";
+  onTK();buildWho(t.who||[]);oi("m-task");
+}
+function buildWho(sel){
+  document.getElementById("ft-who").innerHTML=Object.entries(MB).map(([id,m])=>`
+    <label style="display:flex;align-items:center;gap:4px;padding:3px 9px;border-radius:20px;border:1.5px solid ${sel.includes(id)?m.c:"var(--bd2)"};background:${sel.includes(id)?m.bg:"transparent"};cursor:pointer;font-size:12px;font-weight:${sel.includes(id)?700:400};color:${sel.includes(id)?m.c:"var(--tx2)"}" onclick="togWho(this,'${id}','${m.c}','${m.bg}')">
+      <input type="checkbox" ${sel.includes(id)?"checked":""} value="${id}" style="display:none">${m.e} ${m.name}
+    </label>`).join("");
+}
+function togWho(el,id,c,bg){const cb=el.querySelector("input");cb.checked=!cb.checked;el.style.borderColor=cb.checked?c:"var(--bd2)";el.style.background=cb.checked?bg:"transparent";el.style.color=cb.checked?c:"var(--tx2)";el.style.fontWeight=cb.checked?"700":"400";}
+function getWho(){return Array.from(document.querySelectorAll("#ft-who input:checked")).map(e=>e.value);}
+function onTK(){
+  const k=document.getElementById("ft-k").value;
+  document.getElementById("fg-d").style.display=k==="group"?"":"none";
+  document.getElementById("fg-dl").style.display=k==="individual"?"":"none";
+  document.getElementById("fg-cat").style.display=k==="checklist"?"":"none";
+  document.getElementById("fg-who").style.display=k==="individual"?"":"none";
+}
+function saveTask(){
+  const n=document.getElementById("ft-n").value.trim();if(!n){alert("ใส่ชื่องานด้วย");return;}
+  const eid=document.getElementById("et-id").value;
+  const k=document.getElementById("ft-k").value;
+  const t={id:eid||uid(),kind:k,name:n,date:document.getElementById("ft-date").value,dl:document.getElementById("ft-dl").value,cat:document.getElementById("ft-cat").value,who:getWho(),note:document.getElementById("ft-note").value,done:false};
+  if(eid){const i=D.tasks.findIndex(x=>x.id===eid);if(i>=0){t.done=D.tasks[i].done;D.tasks[i]=t;}}else D.tasks.push(t);
+  save();cm("m-task");render();
+}
+function tog(id){const t=D.tasks.find(x=>x.id===id);if(t){t.done=!t.done;save();render();}}
+function delTask(id){if(confirm("ลบงานนี้?")){D.tasks=D.tasks.filter(t=>t.id!==id);save();render();}}
+
+// ═══════════════════════════════════════════
+// EXPORT / IMPORT
+// ═══════════════════════════════════════════
+function doExport(){const txt=JSON.stringify(D,null,2);navigator.clipboard.writeText(txt).then(()=>alert("คัดลอกแล้ว! ส่งให้เพื่อน Import ได้เลย")).catch(()=>prompt("คัดลอก:",txt));}
+function doImport(){try{D=JSON.parse(document.getElementById("imp-txt").value);save();cm("m-imp");render();alert("Import สำเร็จ!");}catch(e){alert("JSON ไม่ถูกต้อง");}}
+
+// ═══════════════════════════════════════════
+// INIT
+// ═══════════════════════════════════════════
+document.querySelectorAll(".ov").forEach(el=>el.addEventListener("click",e=>{if(e.target===el)el.classList.add("h");}));
+// Add task modal: reset on open
+document.getElementById("m-task").addEventListener("transitionend",()=>{});
+document.querySelector("[onclick=\"oi('m-task')\"]")?.addEventListener("click",()=>{
+  document.getElementById("mt-t").textContent="เพิ่มงาน";
+  document.getElementById("et-id").value="";
+  document.getElementById("ft-n").value="";
+  document.getElementById("ft-k").value="group";
+  document.getElementById("ft-date").value=todayStr;
+  document.getElementById("ft-dl").value=todayStr;
+  document.getElementById("ft-cat").value="general";
+  document.getElementById("ft-note").value="";
+  onTK();buildWho([]);
+});
+
+load();render();
+
+// ═══════════════════════════════════════════
+// CHECK-IN — สถานะของแต่ละคน
+// ═══════════════════════════════════════════
+function rCheckin(){
+  if(!D.checkins)D.checkins={};
+  const now=new Date();
+  const statuses=["🟢 กำลังทำงาน","🟡 ยุ่งนิดหน่อย","🔴 ติดงานอื่น","💤 ยังไม่ได้ดู","✅ เสร็จแล้ววันนี้"];
+  let html=`
+  <div style="background:linear-gradient(135deg,#1E5C2A,#1C3D5A);border-radius:var(--r);padding:16px 20px;color:#fff;margin-bottom:14px">
+    <div style="font-size:11px;opacity:.6;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">🟢 CHECK-IN</div>
+    <div style="font-size:18px;font-weight:700">อัพเดทสถานะ + งานที่กำลังทำ</div>
+    <div style="font-size:12px;opacity:.65;margin-top:2px">เช็คอินทุกวันให้ทีมรู้ว่าคุณกำลังทำอะไรอยู่</div>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;margin-bottom:16px">`;
+  Object.entries(MB).forEach(([id,m])=>{
+    const ci=D.checkins[id]||{status:"💤 ยังไม่ได้ดู",task:"",note:"",ts:""};
+    const today=new Date().toLocaleDateString("th-TH");
+    const isToday=ci.ts===today;
+    html+=`<div style="background:var(--sf);border:2px solid ${isToday?m.c:"var(--bd)"};border-radius:var(--r);overflow:hidden;transition:all .2s">
+      <div style="background:${m.bg};padding:12px 14px;display:flex;align-items:center;gap:10px;border-bottom:1px solid ${isToday?m.c:"var(--bd)"}">
+        <div style="width:38px;height:38px;border-radius:50%;background:${m.c};color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0">${m.e}</div>
+        <div style="flex:1">
+          <div style="font-weight:700;font-size:14px;color:${m.c}">${m.name}</div>
+          <div style="font-size:11px;color:var(--tx3)">${isToday?`✅ Check-in แล้ววันนี้`:`⬜ ยังไม่ Check-in วันนี้`}</div>
+        </div>
+        ${isToday?`<span style="font-size:20px">${ci.status.split(" ")[0]}</span>`:""}
+      </div>
+      <div style="padding:10px 14px">
+        <div style="font-size:12px;font-weight:700;color:var(--tx3);margin-bottom:4px">สถานะ</div>
+        <div style="font-size:13px;font-weight:600;color:${m.c}">${ci.status}</div>
+        ${ci.task?`<div style="margin-top:6px"><div style="font-size:11px;font-weight:700;color:var(--tx3)">กำลังทำ:</div><div style="font-size:13px;color:var(--tx2)">${esc(ci.task)}</div></div>`:""}
+        ${ci.note?`<div style="margin-top:4px;font-size:11px;color:var(--tx3);font-style:italic">${esc(ci.note)}</div>`:""}
+        ${ci.ts?`<div style="font-size:10px;color:var(--tx3);margin-top:6px">อัพเดท: ${ci.ts}</div>`:""}
+      </div>
+      <div style="padding:0 14px 10px">
+        <button class="btn btn-sm" style="width:100%;background:${m.c};color:#fff" onclick="openCheckin('${id}')">
+          ${isToday?"🔄 อัพเดทสถานะ":"🟢 Check-in วันนี้"}
+        </button>
+      </div>
+    </div>`;
+  });
+  html+=`</div>
+  <div class="card">
+    <div class="ch"><h2>📊 สรุปสถานะทีมวันนี้</h2></div>
+    <div style="padding:12px 14px">
+      ${Object.entries(MB).map(([id,m])=>{
+        const ci=D.checkins?.[id]||{status:"💤 ยังไม่ Check-in",task:""};
+        const today=new Date().toLocaleDateString("th-TH");
+        const isToday=D.checkins?.[id]?.ts===today;
+        return`<div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--bd)">
+          <span style="font-size:18px">${m.e}</span>
+          <span style="font-weight:600;color:${m.c};width:70px">${m.name}</span>
+          <span style="font-size:12px">${isToday?ci.status:"💤 ยังไม่ Check-in"}</span>
+          ${ci.task&&isToday?`<span style="font-size:11px;color:var(--tx3);flex:1">→ ${esc(ci.task)}</span>`:`<span style="flex:1"></span>`}
+        </div>`;
+      }).join("")}
+    </div>
+  </div>`;
+  document.getElementById("p-checkin").innerHTML=html;
+  if(!document.getElementById("m-checkin"))document.body.insertAdjacentHTML("beforeend",checkinModalHtml());
+}
+function checkinModalHtml(){
+  const statuses=["🟢 กำลังทำงาน","🟡 ยุ่งนิดหน่อย","🔴 ติดงานอื่น","💤 ยังไม่ได้ดู","✅ เสร็จแล้ววันนี้"];
+  return`<div class="ov h" id="m-checkin">
+  <div class="mo">
+    <div class="moh"><h3 id="mci-t">Check-in</h3><button onclick="cm('m-checkin')" style="font-size:17px;color:var(--tx3)">✕</button></div>
+    <div class="mob">
+      <input type="hidden" id="ci-mid">
+      <div class="fg"><label class="fl">สถานะวันนี้</label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px" id="ci-st-opts">
+          ${statuses.map(s=>`<button onclick="selectCiSt(this,'${s}')" data-st="${s}" style="padding:8px;border-radius:7px;border:1.5px solid var(--bd2);font-size:12px;cursor:pointer;background:var(--bg);transition:all .15s">${s}</button>`).join("")}
+        </div>
+      </div>
+      <div class="fg"><label class="fl">กำลังทำอะไรอยู่?</label><input class="fi" id="ci-task" placeholder="เช่น ทำบทคัดย่อ, แก้ Pitch Deck..."></div>
+      <div class="fg"><label class="fl">Note เพิ่มเติม</label><input class="fi" id="ci-note" placeholder="(ถ้ามี)"></div>
+    </div>
+    <div class="mof"><button class="btn btn-h" onclick="cm('m-checkin')">ยกเลิก</button><button class="btn btn-g" onclick="saveCheckin()">✅ Check-in</button></div>
+  </div></div>`;
+}
+let selectedCiSt="🟢 กำลังทำงาน";
+function selectCiSt(btn,st){
+  selectedCiSt=st;
+  document.querySelectorAll("#ci-st-opts button").forEach(b=>{
+    b.style.background=b.dataset.st===st?"var(--gn)":"var(--bg)";
+    b.style.color=b.dataset.st===st?"#fff":"var(--tx)";
+    b.style.borderColor=b.dataset.st===st?"var(--gn)":"var(--bd2)";
+  });
+}
+function openCheckin(mid){
+  if(!document.getElementById("m-checkin"))document.body.insertAdjacentHTML("beforeend",checkinModalHtml());
+  const m=MB[mid];const ci=D.checkins?.[mid]||{};
+  document.getElementById("mci-t").textContent=`${m.e} ${m.name} — Check-in`;
+  document.getElementById("ci-mid").value=mid;
+  document.getElementById("ci-task").value=ci.task||"";
+  document.getElementById("ci-note").value=ci.note||"";
+  selectedCiSt=ci.status||"🟢 กำลังทำงาน";
+  setTimeout(()=>selectCiSt(null,selectedCiSt),50);
+  oi("m-checkin");
+}
+function saveCheckin(){
+  const mid=document.getElementById("ci-mid").value;
+  if(!D.checkins)D.checkins={};
+  D.checkins[mid]={status:selectedCiSt,task:document.getElementById("ci-task").value.trim(),note:document.getElementById("ci-note").value.trim(),ts:new Date().toLocaleDateString("th-TH")};
+  save();cm("m-checkin");rCheckin();
+}
+
+// ═══════════════════════════════════════════
+// AI RESEARCH TOOLS
+// ═══════════════════════════════════════════
+function rRs(){
+  const resCats=[{id:"research",l:"🔬 วิจัย",c:"#1E5C2A"},{id:"pitchdeck",l:"📊 Pitch Deck",c:"#1A5098"}];
+  let html=`<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px">`;
+  resCats.forEach(cat=>{
+    const ts=D.tasks.filter(t=>t.kind==="checklist"&&t.cat===cat.id);
+    const dn=ts.filter(t=>t.done).length;const p=ts.length>0?Math.round(dn/ts.length*100):0;
+    html+=`<div class="card" style="border-left:4px solid ${cat.c}">
+      <div class="ch"><h2 style="color:${cat.c}">${cat.l}</h2><span style="font-size:12px;font-weight:700;color:${cat.c};font-family:'SF Mono','Courier New',monospace">${p}%</span></div>
+      <div>${ts.map(t=>`<div class="ti${t.done?" done":""}"><button class="ck${t.done?" on":""}" onclick="tog('${t.id}')">${t.done?"✓":""}</button><span class="tt">${esc(t.name)}</span></div>`).join("")}</div>
+    </div>`;
+  });
+  html+=`</div>
+  <div class="card" style="border:2px solid var(--acc)">
+    <div class="ch" style="background:var(--accl)"><h2 style="color:var(--acc)">🤖 AI ช่วยเขียนวิจัย</h2></div>
+    <div style="padding:16px">
+      <div style="display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px">
+        ${["ตรวจไวยากรณ์ภาษาไทย","ตรวจ English Grammar","ปรับภาษาให้วิชาการ","ขยายเนื้อหา","สรุปย่อ","แปลไทย→อังกฤษ","แปลอังกฤษ→ไทย","สร้างบทคัดย่อ","สร้าง Keywords","สร้าง In-text Citation","ตรวจการอ้างอิง APA7"].map(t=>`<button onclick="setAiTask('${t}')" style="padding:5px 11px;border-radius:20px;font-size:12px;font-weight:500;border:1.5px solid var(--accb);color:var(--acc);background:var(--accl);cursor:pointer;transition:all .15s" onmouseover="this.style.background='var(--acc)';this.style.color='#fff'" onmouseout="this.style.background='var(--accl)';this.style.color='var(--acc)'">${t}</button>`).join("")}
+      </div>
+      <textarea id="ai-inp" style="width:100%;padding:10px 12px;border:1.5px solid var(--bd2);border-radius:8px;font-size:13px;resize:vertical;min-height:120px;outline:none;line-height:1.7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,sans-serif" placeholder="วางข้อความที่ต้องการให้ AI ช่วย..." onfocus="this.style.borderColor='var(--acc)'" onblur="this.style.borderColor='var(--bd2)'"></textarea>
+      <div style="display:flex;gap:8px;margin-top:8px">
+        <select id="ai-task-sel" style="flex:1;padding:8px 12px;border:1.5px solid var(--bd2);border-radius:7px;font-size:13px;outline:none;background:var(--bg)">
+          <option>ตรวจไวยากรณ์ภาษาไทย</option>
+          <option>ตรวจ English Grammar</option>
+          <option>ปรับภาษาให้เป็นวิชาการ</option>
+          <option>แปลไทย→อังกฤษ (วิชาการ)</option>
+          <option>แปลอังกฤษ→ไทย (วิชาการ)</option>
+          <option>สรุปย่อ</option>
+          <option>ขยายเนื้อหา</option>
+          <option>สร้างบทคัดย่อ (ไทย)</option>
+          <option>สร้าง Abstract (English)</option>
+          <option>สร้าง Keywords TH+EN</option>
+          <option>ตรวจการอ้างอิง APA 7</option>
+          <option>สร้าง Citation APA 7</option>
+        </select>
+        <button class="btn btn-a" id="ai-run-btn" onclick="runAi()">🤖 วิเคราะห์</button>
+      </div>
+      <div id="ai-result" style="display:none;margin-top:12px">
+        <div style="font-size:11px;font-weight:700;color:var(--tx3);margin-bottom:5px;display:flex;justify-content:space-between;align-items:center">
+          <span>🤖 ผลลัพธ์จาก AI</span>
+          <button onclick="navigator.clipboard.writeText(document.getElementById('ai-out').textContent).then(()=>alert('คัดลอกแล้ว!'))" class="btn btn-sm btn-h">📋 คัดลอก</button>
+        </div>
+        <div id="ai-out" style="background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:14px;font-size:13px;line-height:1.8;white-space:pre-wrap;max-height:300px;overflow-y:auto"></div>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="ch"><h2>📄 Docs วิจัยโดยตรง</h2></div>
+    <div>${(D.resources||DEFAULT_RESOURCES).filter(r=>r.grp&&r.grp.includes("Docs")).map(r=>`<div class="rl">
+      <span style="font-size:15px">${r.ic}</span>
+      <span style="flex:1;font-size:13px;font-weight:500">${esc(r.name)}</span>
+      ${r.url?`<a href="${esc(r.url)}" target="_blank" style="padding:4px 10px;border-radius:6px;font-size:11px;font-weight:600;color:#fff;background:var(--acc)">เปิด ↗</a>`:`<span style="font-size:11px;color:var(--tx3)">ไม่มี link</span>`}
+    </div>`).join("")}</div>
+  </div>`;
+  document.getElementById("p-research").innerHTML=html;
+}
+function setAiTask(t){document.getElementById("ai-task-sel").value=t;}
+async function runAi(){
+  const inp=document.getElementById("ai-inp").value.trim();
+  if(!inp){alert("กรุณาใส่ข้อความก่อน");return;}
+  const task=document.getElementById("ai-task-sel").value;
+  const btn=document.getElementById("ai-run-btn");
+  const resDiv=document.getElementById("ai-result");
+  const outDiv=document.getElementById("ai-out");
+  btn.disabled=true;btn.textContent="⏳ กำลังคิด...";
+  resDiv.style.display="block";outDiv.textContent="กำลังประมวลผล...";
+  const prompts={
+    "ตรวจไวยากรณ์ภาษาไทย":"ตรวจสอบและแก้ไขไวยากรณ์ภาษาไทย ชี้จุดผิดพร้อมเหตุผลและแนะนำคำที่ถูกต้อง",
+    "ตรวจ English Grammar":"Check and correct English grammar. Point out errors with explanations and corrections.",
+    "ปรับภาษาให้วิชาการ":"ปรับข้อความให้เป็นภาษาทางการและเหมาะสมสำหรับงานวิจัยวิชาการ",
+    "ปรับภาษาให้เป็นวิชาการ":"ปรับข้อความให้เป็นภาษาทางการและเหมาะสมสำหรับงานวิจัยวิชาการ",
+    "แปลไทย→อังกฤษ (วิชาการ)":"แปลข้อความต่อไปนี้เป็นภาษาอังกฤษแบบวิชาการ formal academic English",
+    "แปลอังกฤษ→ไทย (วิชาการ)":"แปลข้อความต่อไปนี้เป็นภาษาไทยแบบวิชาการ",
+    "สรุปย่อ":"สรุปข้อความต่อไปนี้ให้กระชับ ได้ใจความ และครบถ้วน",
+    "ขยายเนื้อหา":"ขยายเนื้อหาต่อไปนี้ให้ละเอียดและสมบูรณ์มากขึ้น เพิ่มตัวอย่างและการอธิบาย",
+    "สร้างบทคัดย่อ (ไทย)":"สร้างบทคัดย่อภาษาไทยสำหรับงานวิจัยนี้ ความยาว 250-300 คำ ประกอบด้วย วัตถุประสงค์ วิธีการ ผลและสรุป",
+    "สร้าง Abstract (English)":"Create an academic abstract in English (250-300 words) including purpose, methodology, findings, and conclusions",
+    "สร้าง Keywords TH+EN":"สร้าง Keywords ทั้งภาษาไทยและภาษาอังกฤษ 5-8 คำ พร้อมอธิบายว่าทำไมเลือกคำเหล่านี้",
+    "ตรวจการอ้างอิง APA 7":"ตรวจสอบและแก้ไข reference list ต่อไปนี้ให้ถูกต้องตาม APA 7th edition",
+    "สร้าง Citation APA 7":"สร้าง citation แบบ APA 7 ทั้ง in-text และ reference list จากข้อมูลต่อไปนี้",
+  };
+  const instruction=prompts[task]||task;
+  try{
+    const res=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:1000,system:"คุณคือผู้ช่วยนักวิจัยที่เชี่ยวชาญด้านการเขียนงานวิชาการ ภาษาไทยและภาษาอังกฤษ ตอบกระชับ ชัดเจน เป็นประโยชน์",messages:[{role:"user",content:`${instruction}\n\nข้อความ:\n${inp}`}]})});
+    const data=await res.json();
+    const text=data.content?.map(c=>c.text||"").join("")||"ไม่ได้รับผลลัพธ์";
+    outDiv.textContent=text;
+  }catch(e){outDiv.textContent="เกิดข้อผิดพลาด: "+e.message;}
+  btn.disabled=false;btn.textContent="🤖 วิเคราะห์";
+}
+
+// ═══════════════════════════════════════════
+// FIX CALENDAR — readable text
+// ═══════════════════════════════════════════
+// Override cal-ev styling (fixed inline in rCal calls)
+
+
+// ═══════════════════════════════════════════
+// LINE MESSAGE FUNCTIONS
+// ═══════════════════════════════════════════
+function buildLineMsg(){
+  var s=stats();
+  var dl=daysLeft(INNO);
+  var now=new Date();
+  var days=["อาทิตย์","จันทร์","อังคาร","พุธ","พฤหัสบดี","ศุกร์","เสาร์"];
+  var months=["ม.ค.","ก.พ.","มี.ค.","เม.ย.","พ.ค.","มิ.ย.","ก.ค.","ส.ค.","ก.ย.","ต.ค.","พ.ย.","ธ.ค."];
+  var dateStr="วัน"+days[now.getDay()]+"ที่ "+now.getDate()+" "+months[now.getMonth()]+" "+(now.getFullYear()+543);
+  var od=D.tasks.filter(function(t){return t.kind==="individual"&&!t.done&&t.dl&&isOD(t.dl);});
+  var td2=D.tasks.filter(function(t){return t.kind==="individual"&&!t.done&&t.dl&&isTD(t.dl);});
+  var NL=String.fromCharCode(10);
+  var lines=[
+    "🎬 Thesis Hub — Daily Update",
+    "📅 "+dateStr,
+    "⏳ เหลืออีก "+dl+" วัน → Innovation Day (2-3 พ.ค.)",
+    "📊 ความคืบหน้ารวม: "+s.pct+"% ("+s.done+"/"+s.total+" งาน)",
+    ""
+  ];
+  if(od.length){
+    lines.push("⚠️ งานเกินกำหนด ("+od.length+" รายการ):");
+    od.forEach(function(t){
+      var o=(t.who||[]).map(function(w){return MB[w]?MB[w].name:w;}).join(", ");
+      lines.push("• "+t.name+(o?" ("+o+")":""));
+    });
+    lines.push("");
+  }
+  if(td2.length){
+    lines.push("📅 ครบกำหนดวันนี้:");
+    td2.forEach(function(t){
+      var o=(t.who||[]).map(function(w){return MB[w]?MB[w].name:w;}).join(", ");
+      lines.push("• "+t.name+(o?" ("+o+")":""));
+    });
+    lines.push("");
+  }
+  lines.push("กรุณา tick ✓ ว่าทำแล้วด้วยนะคะ 🙏");
+  return lines.join(NL);
+}
+
+function openLineEditor(){
+  var lp=document.getElementById("line-prev");
+  var cb=document.getElementById("line-copy-btn");
+  if(!lp)return;
+  lp.value=buildLineMsg();
+  lp.style.display="block";
+  if(cb)cb.style.display="";
+  lp.focus();
+}
+
+function copyLineFromEditor(){
+  var ta=document.getElementById("line-prev");
+  if(!ta)return;
+  var txt=ta.value;
+  navigator.clipboard.writeText(txt).then(function(){
+    var btn=document.getElementById("line-copy-btn");
+    if(btn){btn.textContent="✅ คัดลอกแล้ว!";setTimeout(function(){btn.textContent="📋 คัดลอก";},2000);}
+  }).catch(function(){
+    ta.select();
+    document.execCommand("copy");
+    alert("คัดลอกแล้ว!");
+  });
+}
+
+</script>
+
+</body></html>
